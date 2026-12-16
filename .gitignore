@@ -14,3 +14,4 @@ __pycache__/
 /python/build.log
 /cpp/dist/
 /cpp/build.log
+/cpp/*.res

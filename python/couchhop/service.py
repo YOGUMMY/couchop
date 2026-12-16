@@ -331,6 +331,8 @@ def snapshot() -> dict:
 def protection_state(snap: dict) -> tuple[str, str]:
     """(color, label) for the UI dot. Colors: green / amber / red."""
     if not snap.get("running"):
+        if snap.get("proxy_up"):
+            return "red", f"port {snap.get('port')} is in use - stop OpenHop"
         return "red", "service stopped"
     if not snap.get("proxy_up"):
         return "red", "proxy is not listening"

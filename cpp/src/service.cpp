@@ -334,7 +334,10 @@ Snapshot TakeSnapshot() {
 }
 
 std::pair<Color, std::string> ProtectionState(const Snapshot& snap) {
-    if (!snap.running) return {Color::Red, "service stopped"};
+    if (!snap.running) {
+        if (snap.proxyUp) return {Color::Red, "port " + std::to_string(snap.port) + " is in use - stop OpenHop"};
+        return {Color::Red, "service stopped"};
+    }
     if (!snap.proxyUp) return {Color::Red, "proxy is not listening"};
     if (!snap.warpConnected) return {Color::Amber, "reconnecting WARP"};
     if (snap.warpFlag == "on" || snap.warpFlag == "plus") {

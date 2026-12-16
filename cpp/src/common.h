@@ -21,7 +21,7 @@
 namespace ch {
 
 struct Config {
-    static constexpr const char* kVersion = "1.2";
+    static constexpr const char* kVersion = "1.3";
     static constexpr int kWarpProxyPort = 40000;
     static int g_proxyPort;
 

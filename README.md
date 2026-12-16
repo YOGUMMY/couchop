@@ -1,4 +1,4 @@
-# couchhop v1.2
+# couchhop v1.3
 
 A small, quiet IP hopper for OpenCode's free limit.
 
@@ -25,8 +25,9 @@ couchhop-cli.exe stop
 
 ```
 C:\CouchHop\
-  couchhop.exe            app - double-click to open (native C++ build)
+  couchhop.exe            app - double-click to open (native C++ build, feather icon)
   couchhop-cli.exe        command-line companion (native C++ build)
+  assets\                 app icon: couchhop.ico, couchhop.png, couchhop-*.png, make_icon.py (feather generator)
   README.md               this file
   python\                 Python implementation (source, tests, frozen exes)
     couchhop\             Python package (config, util, warp, proxy, guard, keeper, resume, service, ui, cli)
@@ -54,7 +55,11 @@ Nothing else: no telemetry, no ranking, no bundled Tor, no asar patching, no aut
 
 ## Versioning
 
-Releases are `1.1`, `1.2`, `1.3`, ... — bump `VERSION` in `python/couchhop/config.py`, `__version__` in `python/couchhop/__init__.py`, `version` in `python/pyproject.toml`, and `kVersion` in `cpp/src/common.h`, then tag `v1.x`.
+Releases are `1.1`, `1.2`, `1.3`, ... — bump `VERSION` in `python/couchhop/config.py`, `__version__` in `python/couchhop/__init__.py`, `version` in `python/pyproject.toml`, and `kVersion` in `cpp/src/common.h`, then tag `v1.x`. Regenerate the icon with `python assets/make_icon.py` after editing it.
+
+## Troubleshooting
+
+**The window says "port 41987 is in use - stop OpenHop".** Something else is holding the proxy port — usually the original OpenHop is still running in the tray/background. Quit OpenHop first (its window/tray menu or Task Manager), then open `couchhop.exe` again. Check `%LOCALAPPDATA%\couchhop\logs\couchhop.log` for the exact error; a bind failure logs `cannot listen on 127.0.0.1:41987 ... (10048)`. OpenCode's `service.json` already points at `http://127.0.0.1:41987`, so once couchhop owns the port it is wired automatically.
 
 ## Runtime state
 
@@ -127,7 +132,7 @@ Tunables live in `python/couchhop/` (`guard.py`: `COOLDOWN_SECONDS`, `REWALL_SEC
 
 ## Build
 
-Native C++ exes (needs a C++20 MinGW-target toolchain; `cpp\build.cmd` uses `zig c++` from `PATH` or `%TEMP%\opencode\zigpkg\ziglang\zig.exe`, or set `ZIG` to your `zig.exe`):
+Native C++ exes (needs a C++20 MinGW-target toolchain; `cpp\build.cmd` uses `zig c++` from `PATH` or `%TEMP%\opencode\zigpkg\ziglang\zig.exe`, or set `ZIG` to your `zig.exe`; the icon is compiled with `zig rc` from `cpp\app.rc` and embedded as resource 1):
 
 ```
 cpp\build.cmd

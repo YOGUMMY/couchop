@@ -26,6 +26,17 @@ class App:
 
         root.title("couchhop")
         root.configure(bg=BG)
+        self._icon_image = None
+        try:
+            ico = config.asset_path("couchhop.ico")
+            if ico.is_file():
+                root.iconbitmap(default=str(ico))
+            png = config.asset_path("couchhop.png")
+            if png.is_file():
+                self._icon_image = tk.PhotoImage(file=str(png))
+                root.iconphoto(True, self._icon_image)
+        except tk.TclError:
+            pass
         root.geometry("460x320")
         root.minsize(460, 320)
         root.resizable(False, False)

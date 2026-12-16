@@ -6,11 +6,20 @@ import os
 from pathlib import Path
 
 APP_NAME = "couchhop"
-VERSION = "1.2"
+VERSION = "1.3"
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 IS_WINDOWS = os.name == "nt"
 CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
+
+
+def asset_path(name: str) -> Path:
+    """Find a shared asset (e.g. couchhop.ico) in a source checkout or a frozen bundle."""
+    for base in (ROOT_DIR / "assets", ROOT_DIR.parent / "assets"):
+        candidate = base / name
+        if candidate.is_file():
+            return candidate
+    return ROOT_DIR / "assets" / name
 
 
 def _env_int(name: str, default: int) -> int:
