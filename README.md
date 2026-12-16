@@ -1,11 +1,49 @@
-# couchhop v1.1
+# couchhop v1.2
 
-A small, quiet IP hopper for OpenCode's free limit. Two implementations ship from this repo:
+A small, quiet IP hopper for OpenCode's free limit.
 
-- **Python** (3.10+, standard library only, `psutil` optional) — source package, runs from Python or as frozen exes in `dist\`.
-- **C++20** (native Win32/Winsock, no external runtime deps) — sources in `cpp\src\`, builds to `cpp\dist\`.
+## Open the app
 
-It does four things:
+Double-click **`couchhop.exe`** in this folder (`C:\CouchHop\couchhop.exe`). That opens the control window; it starts the background service automatically. Use its **Quit** button to stop the service and close the window.
+
+For the command line, use `couchhop-cli.exe` in the same folder:
+
+```
+couchhop-cli.exe status
+couchhop-cli.exe doctor
+couchhop-cli.exe run          # foreground: proxy + keeper + guard
+couchhop-cli.exe hop          # rotate to a new address right now
+couchhop-cli.exe wire         # point OpenCode's background service at the proxy
+couchhop-cli.exe unwire       # remove couchhop's proxy settings from OpenCode
+couchhop-cli.exe autostart on | off | status
+couchhop-cli.exe stop
+```
+
+`couchhop.exe` with arguments behaves like the CLI too (`couchhop.exe --port 41990 run`). Closing the window leaves the service running; **Quit** stops it.
+
+## Folder layout
+
+```
+C:\CouchHop\
+  couchhop.exe            app - double-click to open (native C++ build)
+  couchhop-cli.exe        command-line companion (native C++ build)
+  README.md               this file
+  python\                 Python implementation (source, tests, frozen exes)
+    couchhop\             Python package (config, util, warp, proxy, guard, keeper, resume, service, ui, cli)
+    tests\                unit + integration tests (no real WARP needed)
+    packaging\            PyInstaller entry points (GUI + CLI)
+    launch.pyw, couchhop.cmd   run from Python source
+    build.cmd, couchhop.spec   PyInstaller build -> python\dist\couchhop.exe, couchhop-cli.exe
+    pyproject.toml
+    dist\                 Python-frozen exes (after build)
+  cpp\                    native C++20 port (same commands, state files and layout)
+    src\                  sources
+    build.cmd             builds couchhop.exe + couchhop-cli.exe into the project root
+```
+
+Only the exes in the project root and `python\dist\` are build products; everything else is source. Both implementations share the same directories, JSON state, mutex (`Local\couchhop-run`) and commands, so you can switch between them without rewiring.
+
+## What it does
 
 - **Proxy** — runs a local HTTP/CONNECT proxy on `127.0.0.1:41987`. Traffic to `opencode.ai` / `opencode.com` (and subdomains) only ever leaves through Cloudflare WARP's local SOCKS5 proxy (`127.0.0.1:40000`), never direct. Other hosts try WARP first, then direct. When WARP is not carrying traffic, OpenCode gets a `503` instead of leaking your real address.
 - **Guard** — tails OpenCode's log. When a free-usage limit line appears, it remembers which chat hit the wall, rotates WARP to a fresh exit address, bumps the epoch (the proxy closes old tunnels so OpenCode reconnects on the new address) and tells that chat to `continue`.
@@ -16,31 +54,11 @@ Nothing else: no telemetry, no ranking, no bundled Tor, no asar patching, no aut
 
 ## Versioning
 
-Releases are `1.1`, `1.2`, `1.3`, ... — bump `VERSION` in `couchhop/config.py`, `__version__` in `couchhop/__init__.py`, `version` in `pyproject.toml`, and `kVersion` in `cpp/src/common.h`, then tag `v1.x`.
+Releases are `1.1`, `1.2`, `1.3`, ... — bump `VERSION` in `python/couchhop/config.py`, `__version__` in `python/couchhop/__init__.py`, `version` in `python/pyproject.toml`, and `kVersion` in `cpp/src/common.h`, then tag `v1.x`.
 
-## Layout
+## Runtime state
 
-```
-couchhop.cmd, launch.pyw      launchers
-couchhop/                     Python package
-  config.py                   paths, ports, host pinning, log patterns
-  util.py                     JSON state, logging, mutex, pause, epoch
-  warp.py                     warp-cli control, trace, /64 prefixes, hop
-  proxy.py                    local HTTP/CONNECT proxy + relay
-  guard.py                    log scanner and rotation loop
-  keeper.py                   WARP health loop
-  resume.py                   drafts.sqlite locks, `continue` launcher
-  service.py                  run/stop, wire/unwire, autostart, status
-  ui.py                       tkinter control window
-  cli.py                      command line
-packaging/                    PyInstaller entry points (GUI + CLI)
-couchhop.spec, build.cmd      PyInstaller build -> dist\couchhop.exe, dist\couchhop-cli.exe
-cpp/src/                      native C++20 port (same commands, state files and layout)
-cpp/build.cmd                 C++ build -> cpp\dist\couchhop.exe, cpp\dist\couchhop-cli.exe
-tests/test_couchhop.py        unit + integration tests (no real WARP needed)
-```
-
-Runtime state lives in `%LOCALAPPDATA%\couchhop` (override with `COUCHHOP_HOME`):
+Lives in `%LOCALAPPDATA%\couchhop` (override with `COUCHHOP_HOME`):
 
 - `logs/couchhop.log` — everything couchhop does
 - `state/guard.json` — log offset, pending chats, hops, burnt prefixes
@@ -50,32 +68,16 @@ Runtime state lives in `%LOCALAPPDATA%\couchhop` (override with `COUCHHOP_HOME`)
 - `state/quit` — stop signal
 - `continue/<session>.log` — output of each `continue` run
 
-Both implementations share the same directories, json state, mutex (`Local\couchhop-run`) and commands, so you can switch between them without rewiring.
+## Turning it on
 
-## Use
+1. Stop any other process on port 41987 (the original OpenHop, if running: `openhop stop` or its tray menu). Nothing else should hold the port; the proxy uses `SO_EXCLUSIVEADDRUSE` and fails fast with a clear message if the port is taken.
+2. `couchhop-cli.exe wire` — writes `HTTPS_PROXY`, `HTTP_PROXY` (and lowercase) = `http://127.0.0.1:41987`, plus `NO_PROXY=127.0.0.1,localhost,::1` into `~/.config/opencode/service.json`, then restarts OpenCode's background service. If `service.json` already points at `http://127.0.0.1:41987`, this is a no-op.
+3. Double-click `couchhop.exe` (or run `couchhop-cli.exe run` in a terminal).
+4. Optional: `couchhop-cli.exe autostart on` adds a `couchhop` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no admin needed).
 
-Frozen exes (no Python needed):
+### Run from Python source
 
-```
-dist\couchhop.exe                  # control window; starts the service in the background
-dist\couchhop-cli.exe status
-dist\couchhop-cli.exe doctor
-dist\couchhop-cli.exe run          # foreground: proxy + keeper + guard
-dist\couchhop-cli.exe hop          # rotate to a new address right now
-dist\couchhop-cli.exe wire         # point OpenCode's background service at the proxy
-dist\couchhop-cli.exe unwire       # remove couchhop's proxy settings from OpenCode
-dist\couchhop-cli.exe autostart on | off | status
-dist\couchhop-cli.exe stop
-```
-
-Native C++ build (same commands, in `cpp\dist\`):
-
-```
-cpp\dist\couchhop.exe
-cpp\dist\couchhop-cli.exe status
-```
-
-From source:
+From `C:\CouchHop\python`:
 
 ```
 couchhop.cmd status
@@ -89,18 +91,9 @@ couchhop.cmd autostart on | off | status
 couchhop.cmd stop
 ```
 
-Or directly with Python: `python C:\CouchHop\launch.pyw status`, or `python -m couchhop status` from the project directory.
+Or `python python\launch.pyw status` from the project root, or `python -m couchhop status` from `python\`.
 
-`couchhop.exe` with arguments behaves like the CLI (`couchhop.exe --port 41990 run`). Started with no arguments it opens the control window and starts the service if needed; the **Quit** button stops the service and exits, closing the window leaves the service running.
-
-Turning it on:
-
-1. Stop any other process on port 41987 (the original OpenHop, if running: `openhop stop` or its tray menu). Nothing else should hold the port; the proxy uses `SO_EXCLUSIVEADDRUSE` and fails fast with a clear message if the port is taken.
-2. `couchhop wire` — writes `HTTPS_PROXY`, `HTTP_PROXY` (and lowercase) = `http://127.0.0.1:41987`, plus `NO_PROXY=127.0.0.1,localhost,::1` into `~/.config/opencode/service.json`, then restarts OpenCode's background service. If `service.json` already points at `http://127.0.0.1:41987`, this is a no-op.
-3. `couchhop run` (or `couchhop ui`, which starts the service in the background).
-4. Optional: `couchhop autostart on` adds a `couchhop` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no admin needed).
-
-Requirements:
+## Requirements
 
 - Cloudflare WARP installed with `warp-cli.exe`. The keeper puts it into proxy mode (`mode proxy`, `tunnel protocol set MASQUE`, `proxy port 40000`). It needs a registered WARP client; `registration new` is only attempted when `warp-cli` reports registration missing.
 - `curl.exe` (ships with Windows 11) for reading `https://opencode.ai/cdn-cgi/trace` through the SOCKS proxy. An exit is only accepted when the trace says `warp=on` or `warp=plus`.
@@ -130,30 +123,30 @@ Environment variables:
 
 `COUCHHOP_PORT` and `--port` change where the proxy listens; run the same value when starting, wiring and checking (`couchhop-cli.exe --port 41990 run`). `wire` writes `http://127.0.0.1:<port>` for the active port.
 
-Tunables live at the top of `guard.py` (`COOLDOWN_SECONDS`, `REWALL_SECONDS`, `HUNT_GAP_SECONDS`, `MAX_HOPS`, `STRAGGLER_SECONDS`), `keeper.py` (`KEEPER_TICK`, `LEAK_CHECK_SECONDS`), `warp.py` (`TRACE_URLS`) and `config.py` (`WALL_PATTERNS`, pinned hosts); the C++ port mirrors them as `kGuard*`/`kKeeper*` constants in `common.h`, `warp.cpp` and `guard.cpp`.
+Tunables live in `python/couchhop/` (`guard.py`: `COOLDOWN_SECONDS`, `REWALL_SECONDS`, `HUNT_GAP_SECONDS`, `MAX_HOPS`, `STRAGGLER_SECONDS`; `keeper.py`: `KEEPER_TICK`, `LEAK_CHECK_SECONDS`; `warp.py`: `TRACE_URLS`; `config.py`: `WALL_PATTERNS`, pinned hosts). The C++ port mirrors them as `kGuard*`/`kKeeper*` constants in `cpp/src/common.h`, `warp.cpp` and `guard.cpp`.
 
 ## Build
 
-Python exes (needs Python + PyInstaller: `pip install pyinstaller`):
-
-```
-build.cmd
-```
-
-Outputs `dist\couchhop.exe` (windowed) and `dist\couchhop-cli.exe` (console). The CLI build excludes tkinter; the GUI build excludes unittest/pydoc.
-
-C++ exes (needs a C++20 MinGW-target toolchain; `cpp\build.cmd` uses `zig c++` from `PATH` or `%TEMP%\opencode\zigpkg\ziglang\zig.exe`, or set `ZIG` to your `zig.exe`):
+Native C++ exes (needs a C++20 MinGW-target toolchain; `cpp\build.cmd` uses `zig c++` from `PATH` or `%TEMP%\opencode\zigpkg\ziglang\zig.exe`, or set `ZIG` to your `zig.exe`):
 
 ```
 cpp\build.cmd
 ```
 
-Outputs `cpp\dist\couchhop.exe` and `cpp\dist\couchhop-cli.exe` (~1.25 MB each, PE subsystem GUI/console, no external DLLs beyond system Win32/Winsock/`winsqlite3.dll` loaded dynamically for `drafts.sqlite` and `opencode.db`).
+Outputs `couchhop.exe` and `couchhop-cli.exe` in the project root (~1.25 MB each, PE subsystem GUI/console, no external DLLs beyond system Win32/Winsock/`winsqlite3.dll` loaded dynamically for `drafts.sqlite` and `opencode.db`).
+
+Python-frozen exes (needs Python + PyInstaller: `pip install pyinstaller`):
+
+```
+python\build.cmd
+```
+
+Outputs `python\dist\couchhop.exe` (windowed) and `python\dist\couchhop-cli.exe` (console). The CLI build excludes tkinter; the GUI build excludes unittest/pydoc.
 
 ## Tests
 
 ```
-cd C:\CouchHop
+cd C:\CouchHop\python
 python -m unittest discover -s tests -v
 ```
 

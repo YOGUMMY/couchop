@@ -2,8 +2,15 @@ __pycache__/
 *.pyc
 .venv/
 .pytest_cache/
-build/
-dist/
-cpp/dist/
-cpp/build.log
+
+# build outputs and work dirs (exes are not committed)
+/build/
+/dist/
+/couchhop.exe
+/couchhop-cli.exe
 *.pdb
+/python/build/
+/python/dist/
+/python/build.log
+/cpp/dist/
+/cpp/build.log

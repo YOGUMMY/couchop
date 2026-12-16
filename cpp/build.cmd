@@ -15,18 +15,19 @@ if not defined ZIG (
   exit /b 1
 )
 
-if not exist dist mkdir dist
-
 set CXXFLAGS=-std=c++20 -O2 -target x86_64-windows-gnu -Wall -Wextra -Wno-unused-parameter
 set SOURCES=src\common.cpp src\json.cpp src\warp.cpp src\proxy.cpp src\sqlite.cpp src\resume.cpp src\guard.cpp src\keeper.cpp src\service.cpp src\ui.cpp src\cli.cpp
 set LIBS=-lws2_32 -ladvapi32 -lshell32 -luser32 -lgdi32
 
 echo building couchhop-cli.exe ...
-"%ZIG%" c++ %CXXFLAGS% %SOURCES% src\main_cli.cpp -o dist\couchhop-cli.exe %LIBS%
+"%ZIG%" c++ %CXXFLAGS% %SOURCES% src\main_cli.cpp -o ..\couchhop-cli.exe %LIBS%
 if errorlevel 1 exit /b 1
 
 echo building couchhop.exe ...
-"%ZIG%" c++ %CXXFLAGS% -Wl,--subsystem,windows -Wl,--entry,WinMainCRTStartup %SOURCES% src\main_gui.cpp -o dist\couchhop.exe %LIBS%
+"%ZIG%" c++ %CXXFLAGS% -Wl,--subsystem,windows -Wl,--entry,WinMainCRTStartup %SOURCES% src\main_gui.cpp -o ..\couchhop.exe %LIBS%
 if errorlevel 1 exit /b 1
 
-echo done: cpp\dist\couchhop.exe and cpp\dist\couchhop-cli.exe
+if exist ..\couchhop.pdb del /q ..\couchhop.pdb
+if exist ..\couchhop-cli.pdb del /q ..\couchhop-cli.pdb
+
+echo done: couchhop.exe and couchhop-cli.exe in the project root
