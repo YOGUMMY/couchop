@@ -23,6 +23,11 @@ def cmd_status() -> int:
         proxy_line = f"listening on 127.0.0.1:{s['port']}"
     elif s["proxy_up"]:
         proxy_line = f"127.0.0.1:{s['port']} is in use by another process (original OpenHop?)"
+    elif s["running"] and s.get("proxy_error"):
+        proxy_line = (
+            f"not listening on 127.0.0.1:{s['port']} "
+            f"(retrying: {s['proxy_error']})"
+        )
     else:
         proxy_line = f"not listening on 127.0.0.1:{s['port']}"
     print(f"  proxy       {proxy_line}")

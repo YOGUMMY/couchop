@@ -20,6 +20,7 @@ public:
     ~Server();
     bool Start(int port, std::string& errorOut);
     void Shutdown();
+    bool Running() const { return running_.load(); }
     int Port() const { return port_; }
 
 private:

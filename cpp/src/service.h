@@ -17,6 +17,7 @@ struct Snapshot {
     double heartbeatAge = 0.0;
     int port = 0;
     bool proxyUp = false;
+    std::string proxyError;
     bool warpBin = false;
     bool warpConnected = false;
     std::string warpStatus = "unavailable";

@@ -555,10 +555,15 @@ bool IsRunning() {
     return true;
 }
 
-void WriteHeartbeat() {
+void WriteHeartbeat(bool proxyUp, int port, const std::string& proxyError) {
     Json j = Json::object();
     j.set("pid", Json::number((double)GetCurrentProcessId()));
     j.set("at", Json::number(NowSeconds()));
+    if (port > 0) {
+        j.set("proxy_up", Json::boolean(proxyUp));
+        j.set("port", Json::number((double)port));
+        j.set("proxy_error", Json::string(proxyError));
+    }
     WriteFileAtomic(Config::heartbeatFile(), JsonDump(j));
 }
 

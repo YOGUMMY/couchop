@@ -250,8 +250,21 @@ void HandleCommand(UiApp& app, int id) {
             InvalidateRect(app.hwnd, nullptr, TRUE);
             HWND hwnd = app.hwnd;
             std::thread([hwnd]() {
-                service::Stop();
-                PostMessageW(hwnd, WM_APP_CLOSE, 0, 0);
+                bool ok = false;
+                std::string text;
+                try {
+                    ok = service::Stop();
+                    if (!ok) {
+                        text = "could not stop - OpenCode wiring could not be removed; service kept running - see logs";
+                    }
+                } catch (...) {
+                    text = "could not stop the service - see logs";
+                }
+                if (ok) {
+                    PostMessageW(hwnd, WM_APP_CLOSE, 0, 0);
+                } else {
+                    PostMessageW(hwnd, WM_APP_DONE, 0, (LPARAM)new std::string(text));
+                }
             }).detach();
             break;
         }

@@ -18,9 +18,10 @@ _TMP = Path(tempfile.mkdtemp(prefix="couchhop-test-"))
 os.environ["COUCHHOP_HOME"] = str(_TMP / "home")
 os.environ["COUCHHOP_OPENCODE_DIR"] = str(_TMP / "opencode")
 os.environ["COUCHHOP_OPENCODE_LOG"] = str(_TMP / "opencode" / "log" / "opencode.log")
+os.environ["COUCHHOP_OPENCODE_CONFIG"] = str(_TMP / "opencode-config")
 os.environ.pop("COUCHHOP_PORT", None)
 
-from couchhop import config, guard, probe, proxy, resume, util, warp  # noqa: E402
+from couchhop import config, guard, keeper, probe, proxy, resume, service, util, warp  # noqa: E402
 
 SID_A = "ses_d84d87b58ffexkg0cQuMt4xE3p"
 SID_B = "ses_d84ffd8ddffes41XTrtI81f6dx"
@@ -820,6 +821,458 @@ class WarpTests(AttackTools):
             self.assertFalse(warp._wait_for_registration(3))
         self.assertEqual(run_warp.call_count, 3)
 
+    def test_trace_records_leaking_path_state(self) -> None:
+        result = mock.Mock(returncode=0, stdout="ip=1.2.3.4\nwarp=off\ncolo=FRA\n", stderr="")
+        with mock.patch("couchhop.warp.shutil.which", return_value="curl.exe"), \
+                mock.patch("couchhop.util.run_hidden", return_value=result):
+            info = warp.trace(timeout=2.0)
+        self.assertEqual(info["warp"], "off")
+        self.assertTrue(warp.warp_path_leaking(120))
+
+    def test_ensure_connected_respects_pause_before_changes(self) -> None:
+        with mock.patch("couchhop.warp.status", return_value=(False, "Disconnected")), \
+                mock.patch("couchhop.warp.util.is_paused", return_value=True), \
+                mock.patch("couchhop.warp.apply_proxy_mode") as apply_mode, \
+                mock.patch("couchhop.warp.run_warp") as run_warp:
+            self.assertFalse(warp.ensure_connected())
+        apply_mode.assert_not_called()
+        run_warp.assert_not_called()
+
+    def test_ensure_connected_stops_before_destructive_reset_when_paused(self) -> None:
+        with mock.patch("couchhop.warp.status", return_value=(False, "Disconnected")), \
+                mock.patch("couchhop.warp.config_ok", return_value=True), \
+                mock.patch("couchhop.warp.wait_connected", return_value=False), \
+                mock.patch("couchhop.warp.util.is_paused", side_effect=[False, True]), \
+                mock.patch("couchhop.warp.run_warp") as run_warp:
+            self.assertFalse(warp.ensure_connected())
+        commands = [call.args[0] for call in run_warp.call_args_list]
+        self.assertEqual(commands, [["connect"]])
+
+
+class KeeperTests(AttackTools):
+    def test_leak_watch_reports_once_repairs_with_gap_and_logs_recovery(self) -> None:
+        watch = keeper.LeakWatch()
+        logs: list[str] = []
+        repairs: list[int] = []
+        self.patch_stack(
+            mock.patch("couchhop.keeper._log", side_effect=logs.append),
+            mock.patch("couchhop.keeper.util.is_paused", return_value=False),
+            mock.patch("couchhop.keeper.warp.repair_leak", side_effect=lambda: repairs.append(1) or True),
+        )
+        leaking = {"warp": "off"}
+        watch.observe(leaking, now=100.0)
+        self.assertEqual(repairs, [])
+        self.assertTrue(watch.reported)
+        self.assertEqual(watch.leaks, 1)
+        self.assertEqual(sum("leaving with your own IP" in line for line in logs), 1)
+
+        watch.observe(leaking, now=120.0)
+        self.assertEqual(len(repairs), 1)
+        self.assertEqual(watch.leaks, 0)
+        self.assertFalse(watch.reported)
+        self.assertTrue(any("leak repaired" in line for line in logs))
+
+        watch.observe(leaking, now=130.0)
+        watch.observe(leaking, now=140.0)
+        self.assertEqual(len(repairs), 1)
+        self.assertEqual(watch.leaks, 2)
+
+        watch.observe(leaking, now=240.0)
+        self.assertEqual(len(repairs), 2)
+
+        logs.clear()
+        watch.observe({"warp": "on"}, now=250.0)
+        self.assertEqual(logs, [])
+
+    def test_leak_watch_logs_recovery_after_failed_repair(self) -> None:
+        watch = keeper.LeakWatch()
+        logs: list[str] = []
+        self.patch_stack(
+            mock.patch("couchhop.keeper._log", side_effect=logs.append),
+            mock.patch("couchhop.keeper.util.is_paused", return_value=False),
+            mock.patch("couchhop.keeper.warp.repair_leak", return_value=False),
+        )
+        leaking = {"warp": "off"}
+        watch.observe(leaking, now=100.0)
+        watch.observe(leaking, now=200.0)
+        self.assertTrue(any("still leaking" in line for line in logs))
+        logs.clear()
+        watch.observe({"warp": "plus"}, now=210.0)
+        self.assertEqual(logs, ["traffic goes through WARP again"])
+        self.assertEqual(watch.leaks, 0)
+        self.assertFalse(watch.reported)
+
+    def test_leak_watch_skips_repair_while_paused(self) -> None:
+        watch = keeper.LeakWatch()
+        logs: list[str] = []
+        repair = mock.Mock()
+        self.patch_stack(
+            mock.patch("couchhop.keeper._log", side_effect=logs.append),
+            mock.patch("couchhop.keeper.util.is_paused", return_value=True),
+            mock.patch("couchhop.keeper.warp.repair_leak", repair),
+        )
+        leaking = {"warp": "off"}
+        watch.observe(leaking, now=100.0)
+        watch.observe(leaking, now=200.0)
+        repair.assert_not_called()
+        self.assertTrue(watch.reported)
+        self.assertEqual(sum("leaving with your own IP" in line for line in logs), 1)
+
+
+class _FakeProxyServer:
+    def __init__(self) -> None:
+        self.alive = True
+        self.shutdown_calls = 0
+        self.close_calls = 0
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+    def shutdown(self) -> None:
+        self.shutdown_calls += 1
+        self.alive = False
+
+    def server_close(self) -> None:
+        self.close_calls += 1
+
+
+class ServiceTests(AttackTools):
+    def setUp(self) -> None:
+        super().setUp()
+        self.saved_port = config.PROXY_PORT
+        config.PROXY_PORT = 41987
+        config.OPENCODE_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        self.svc_path = config.OPENCODE_CONFIG_DIR / "service.json"
+        self.svc_path.unlink(missing_ok=True)
+        for path in (config.QUIT_FILE, config.HEARTBEAT_FILE, config.PAUSE_FILE):
+            path.unlink(missing_ok=True)
+
+    def tearDown(self) -> None:
+        config.PROXY_PORT = self.saved_port
+        self.svc_path.unlink(missing_ok=True)
+        for path in (config.QUIT_FILE, config.HEARTBEAT_FILE, config.PAUSE_FILE):
+            path.unlink(missing_ok=True)
+        super().tearDown()
+
+    def _write_service(self, data: dict) -> None:
+        self.svc_path.write_text(json.dumps(data), encoding="utf-8")
+
+    def _read_service(self) -> dict:
+        return json.loads(self.svc_path.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _dead_local_port() -> int:
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        return port
+
+    def _patch_restart(self, returncode: int = 0):
+        calls: list[tuple[list[str], float, bool]] = []
+
+        def fake_hidden(args, timeout=15.0):
+            calls.append((list(args), timeout, config.QUIT_FILE.exists()))
+            return mock.Mock(returncode=returncode, stdout="", stderr="")
+
+        self.patch_stack(
+            mock.patch("couchhop.resume.find_opencode_cli", return_value=r"C:\fake\opencode.exe"),
+            mock.patch("couchhop.util.run_hidden", side_effect=fake_hidden),
+        )
+        return calls
+
+    def test_proxy_supervisor_retries_bind_and_rebinds_dead_listener(self) -> None:
+        server = _FakeProxyServer()
+        attempts: list[int] = []
+
+        def bind(port: int):
+            attempts.append(port)
+            if len(attempts) == 1:
+                raise OSError("[WinError 10048] Only one usage of each socket address")
+            return server
+
+        clock = {"now": 0.0}
+        log_path = config.LOG_FILE
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        before = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
+        supervisor = service.ProxySupervisor(
+            41987, bind=bind, now=lambda: clock["now"], retry_seconds=2.5
+        )
+        self.assertFalse(supervisor.ensure())
+        self.assertEqual(attempts, [41987])
+        self.assertIn("10048", supervisor.error)
+        clock["now"] = 1.0
+        self.assertFalse(supervisor.ensure())
+        self.assertEqual(attempts, [41987])
+        clock["now"] = 2.5
+        self.assertTrue(supervisor.ensure())
+        self.assertEqual(attempts, [41987, 41987])
+        self.assertEqual(supervisor.error, "")
+        self.assertTrue(supervisor.ensure())
+        self.assertEqual(len(attempts), 2)
+        after = log_path.read_text(encoding="utf-8")
+        self.assertEqual(after.count("cannot listen on 127.0.0.1:41987"), before.count("cannot listen on 127.0.0.1:41987") + 1)
+
+        server.alive = False
+        replacement = _FakeProxyServer()
+
+        def rebind(port: int):
+            attempts.append(port)
+            return replacement
+
+        supervisor._bind = rebind
+        clock["now"] = 2.6
+        self.assertTrue(supervisor.ensure())
+        self.assertEqual(len(attempts), 3)
+        self.assertGreaterEqual(server.close_calls, 1)
+        supervisor.close()
+        self.assertGreaterEqual(replacement.shutdown_calls, 1)
+
+    def test_run_retries_bind_and_starts_guard_only_after_bound(self) -> None:
+        server = _FakeProxyServer()
+        attempts: list[int] = []
+        guard_started: list[tuple[int, int]] = []
+
+        def bind(port: int):
+            attempts.append(port)
+            if len(attempts) < 3:
+                raise OSError("address already in use")
+            return server
+
+        def fake_guard(stop_event, port: int) -> None:
+            guard_started.append((len(attempts), port))
+            config.QUIT_FILE.write_text("stop", encoding="utf-8")
+
+        self.patch_stack(
+            mock.patch("couchhop.service.proxy.start_proxy", side_effect=bind),
+            mock.patch("couchhop.service.guard.guard_loop", side_effect=fake_guard),
+            mock.patch("couchhop.service.keeper.keeper_loop", side_effect=lambda stop_event: None),
+            mock.patch("couchhop.service.util.acquire_single_instance", return_value=True),
+            mock.patch("couchhop.service.util.write_heartbeat"),
+            mock.patch("couchhop.service._recover_stale_wire", return_value=True),
+            mock.patch("couchhop.service._prepare_shutdown", return_value=True),
+            mock.patch("couchhop.service.BIND_RETRY_SECONDS", 0.02),
+            mock.patch("couchhop.service.RUN_WAIT_SECONDS", 0.02),
+        )
+        results: list[int] = []
+        thread = threading.Thread(target=lambda: results.append(service.run(41987)), daemon=True)
+        thread.start()
+        thread.join(5.0)
+        self.assertFalse(thread.is_alive(), "service.run did not stop after guard requested quit")
+        self.assertEqual(results, [0])
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(guard_started, [(3, 41987)])
+        self.assertGreaterEqual(server.shutdown_calls, 1)
+
+    def test_stop_unwires_before_writing_quit_and_preserves_fields(self) -> None:
+        self._write_service({
+            "password": "keep-me",
+            "custom": {"nested": True},
+            "env": {
+                "HTTPS_PROXY": "http://127.0.0.1:41987",
+                "HTTP_PROXY": "http://127.0.0.1:41987",
+                "https_proxy": "http://127.0.0.1:41987",
+                "http_proxy": "http://127.0.0.1:41987",
+                "NO_PROXY": "127.0.0.1,localhost,::1",
+                "no_proxy": "127.0.0.1,localhost,::1",
+                "KEEP_ENV": "1",
+            },
+        })
+        restart_calls = self._patch_restart(0)
+        state = {"running": True}
+
+        def fake_running() -> bool:
+            if config.QUIT_FILE.exists():
+                state["running"] = False
+            return state["running"]
+
+        self.patch_stack(mock.patch("couchhop.service.util.is_running", side_effect=fake_running))
+        self.assertTrue(service.stop(wait=1.0))
+        self.assertEqual(len(restart_calls), 1)
+        self.assertFalse(restart_calls[0][2], "OpenCode was restarted after quit was requested")
+        cfg = self._read_service()
+        self.assertEqual(cfg["password"], "keep-me")
+        self.assertEqual(cfg["custom"], {"nested": True})
+        self.assertEqual(cfg["env"], {"KEEP_ENV": "1"})
+        self.assertFalse(config.QUIT_FILE.exists())
+
+    def test_stop_keeps_service_alive_when_restart_fails(self) -> None:
+        self._write_service({
+            "password": "keep-me",
+            "env": {"HTTPS_PROXY": "http://127.0.0.1:41987", "HTTP_PROXY": "http://127.0.0.1:41987"},
+        })
+        restart_calls = self._patch_restart(1)
+        self.patch_stack(mock.patch("couchhop.service.util.is_running", return_value=True))
+        self.assertFalse(service.stop(wait=0.05))
+        self.assertEqual(len(restart_calls), 1)
+        self.assertFalse(config.QUIT_FILE.exists(), "quit file was written despite restart failure")
+        cfg = self._read_service()
+        self.assertEqual(cfg, {
+            "password": "keep-me",
+            "env": {"HTTPS_PROXY": "http://127.0.0.1:41987", "HTTP_PROXY": "http://127.0.0.1:41987"},
+        })
+
+    def test_stop_keeps_service_alive_when_unwire_write_fails(self) -> None:
+        original = {
+            "password": "keep-me",
+            "env": {"HTTPS_PROXY": "http://127.0.0.1:41987", "HTTP_PROXY": "http://127.0.0.1:41987"},
+        }
+        self._write_service(original)
+        self.patch_stack(
+            mock.patch("couchhop.service.util.is_running", return_value=True),
+            mock.patch("couchhop.service.util.write_json", return_value=False),
+            mock.patch("couchhop.resume.find_opencode_cli", return_value=None),
+        )
+        self.assertFalse(service.stop(wait=0.05))
+        self.assertFalse(config.QUIT_FILE.exists())
+        self.assertEqual(self._read_service(), original)
+
+    def test_stop_when_service_down_clears_stale_dead_local_wire(self) -> None:
+        dead = self._dead_local_port()
+        self._write_service({
+            "password": "keep-me",
+            "env": {
+                "HTTPS_PROXY": f"http://127.0.0.1:{dead}",
+                "HTTP_PROXY": f"http://127.0.0.1:{dead}",
+            },
+        })
+        restart_calls = self._patch_restart(0)
+        self.patch_stack(mock.patch("couchhop.service.util.is_running", return_value=False))
+        self.assertTrue(service.stop())
+        self.assertEqual(len(restart_calls), 1)
+        cfg = self._read_service()
+        self.assertEqual(cfg["password"], "keep-me")
+        self.assertNotIn("env", cfg)
+
+    def test_unwire_restart_failure_rolls_back_exact_file(self) -> None:
+        original = (
+            '{\n  "password": "keep-me",\n  "custom": [1, 2],\n'
+            '  "env": {"HTTPS_PROXY": "http://127.0.0.1:41987", "KEEP": "yes"}\n}\n'
+        )
+        self.svc_path.write_text(original, encoding="utf-8")
+        restart_calls = self._patch_restart(1)
+        ok, message = service.unwire()
+        self.assertFalse(ok)
+        self.assertIn("restart failed", message)
+        self.assertEqual(len(restart_calls), 1)
+        self.assertEqual(self.svc_path.read_text(encoding="utf-8"), original)
+
+    def test_stale_wire_restart_failure_keeps_file_for_retry(self) -> None:
+        dead = self._dead_local_port()
+        original = {
+            "password": "keep-me",
+            "env": {"HTTPS_PROXY": f"http://127.0.0.1:{dead}"},
+        }
+        self._write_service(original)
+        restart_calls = self._patch_restart(1)
+        self.assertFalse(service._recover_stale_wire())
+        self.assertEqual(self._read_service(), original)
+        self.assertFalse(service._recover_stale_wire())
+        self.assertEqual(len(restart_calls), 2)
+        self.assertEqual(self._read_service(), original)
+
+    def test_stop_timeout_keeps_quit_file_for_service(self) -> None:
+        self.patch_stack(
+            mock.patch("couchhop.service.util.is_running", return_value=True),
+            mock.patch("couchhop.resume.find_opencode_cli", return_value=None),
+        )
+        self.assertFalse(service.stop(wait=0.01))
+        self.assertTrue(config.QUIT_FILE.exists())
+
+    def test_stop_when_service_down_leaves_live_local_wire(self) -> None:
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        live_port = listener.getsockname()[1]
+        original = {
+            "password": "keep-me",
+            "env": {"HTTPS_PROXY": f"http://127.0.0.1:{live_port}"},
+        }
+        try:
+            self._write_service(original)
+            self.patch_stack(
+                mock.patch("couchhop.service.util.is_running", return_value=False),
+                mock.patch("couchhop.resume.find_opencode_cli", return_value=None),
+            )
+            self.assertTrue(service.stop())
+            self.assertEqual(self._read_service(), original)
+        finally:
+            listener.close()
+
+    def test_stop_when_running_leaves_live_other_proxy_wire(self) -> None:
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        live_port = listener.getsockname()[1]
+        original = {
+            "password": "keep-me",
+            "env": {"HTTPS_PROXY": f"http://127.0.0.1:{live_port}"},
+        }
+        try:
+            self._write_service(original)
+            state = {"running": True}
+
+            def fake_running() -> bool:
+                if config.QUIT_FILE.exists():
+                    state["running"] = False
+                return state["running"]
+
+            self.patch_stack(
+                mock.patch("couchhop.resume.find_opencode_cli", return_value=None),
+                mock.patch("couchhop.service.util.is_running", side_effect=fake_running),
+            )
+            self.assertTrue(service.stop(wait=1.0))
+            self.assertEqual(self._read_service(), original)
+        finally:
+            listener.close()
+
+    def test_unwire_missing_service_json_does_not_create_file(self) -> None:
+        self.patch_stack(mock.patch("couchhop.resume.find_opencode_cli", return_value=None))
+        ok, message = service.unwire()
+        self.assertTrue(ok)
+        self.assertIn("no service.json", message)
+        self.assertFalse(self.svc_path.exists())
+
+    def test_startup_recover_stale_wire_clears_dead_localhost(self) -> None:
+        dead = self._dead_local_port()
+        self._write_service({
+            "password": "keep-me",
+            "env": {"HTTPS_PROXY": f"http://127.0.0.1:{dead}"},
+        })
+        restart_calls = self._patch_restart(0)
+        self.assertTrue(service._recover_stale_wire())
+        self.assertEqual(len(restart_calls), 1)
+        cfg = self._read_service()
+        self.assertEqual(cfg["password"], "keep-me")
+        self.assertNotIn("env", cfg)
+
+        dead2 = self._dead_local_port()
+        self._write_service({"env": {"HTTPS_PROXY": f"http://127.0.0.1:{dead2}"}})
+        self.assertTrue(service._recover_stale_wire())
+        self.assertEqual(len(restart_calls), 2)
+
+    def test_wire_reports_restart_failure_and_preserves_fields(self) -> None:
+        self._write_service({"password": "keep-me", "custom": 7})
+        restart_calls = self._patch_restart(1)
+        ok, message = service.wire(41987)
+        self.assertFalse(ok)
+        self.assertIn("restart failed", message)
+        self.assertEqual(len(restart_calls), 1)
+        cfg = self._read_service()
+        self.assertEqual(cfg["password"], "keep-me")
+        self.assertEqual(cfg["custom"], 7)
+        self.assertEqual(cfg["env"]["HTTPS_PROXY"], "http://127.0.0.1:41987")
+        self.assertEqual(cfg["env"]["NO_PROXY"], "127.0.0.1,localhost,::1")
+
+    def test_protection_state_reports_port_in_use_error(self) -> None:
+        snap = {
+            "running": True,
+            "proxy_up": False,
+            "port": 41987,
+            "proxy_error": "[WinError 10048] Only one usage of each socket address",
+        }
+        self.assertEqual(service.protection_state(snap), ("red", "port 41987 is in use - stop OpenHop"))
+
 
 # --- proxy tests -------------------------------------------------------------------
 
@@ -898,7 +1351,7 @@ class _FakeSocks(socketserver.ThreadingTCPServer):
 class ProxyTests(unittest.TestCase):
     def setUp(self) -> None:
         config.STATE_DIR.mkdir(parents=True, exist_ok=True)
-        for path in (config.PAUSE_FILE, config.EPOCH_FILE):
+        for path in (config.PAUSE_FILE, config.EPOCH_FILE, config.WARP_LEAK_FILE):
             path.unlink(missing_ok=True)
         self.echo = _EchoServer(("127.0.0.1", 0), _EchoHandler)
         self.echo_port = self.echo.server_address[1]
@@ -1005,6 +1458,31 @@ class ProxyTests(unittest.TestCase):
                 client.close()
         finally:
             config.WARP_PROXY_PORT = self.socks.server_address[1]
+
+        config.WARP_LEAK_FILE.unlink(missing_ok=True)
+
+    def test_pinned_host_fails_closed_when_warp_path_is_leaking(self) -> None:
+        config.PAUSE_FILE.unlink(missing_ok=True)
+        warp.record_warp_path({"warp": "off"})
+        try:
+            with self.assertRaises(proxy.NoRealIpError) as raised:
+                proxy._open_upstream("api.opencode.ai", 443)
+            self.assertIn("leaking", str(raised.exception))
+
+            client = socket.create_connection(("127.0.0.1", self.port), timeout=3.0)
+            try:
+                client.sendall(b"CONNECT api.opencode.ai:443 HTTP/1.1\r\nHost: api.opencode.ai:443\r\n\r\n")
+                reply = self._read_until(client, b"\r\n\r\n", timeout=5.0)
+                self.assertTrue(reply.startswith(b"HTTP/1.1 503"), reply)
+                self.assertIn(proxy.NO_REAL_IP_REASON.encode(), reply)
+            finally:
+                client.close()
+
+            # Non-pinned hosts are not held to the fail-closed path and may still relay.
+            upstream = proxy._open_upstream("127.0.0.1", self.echo_port)
+            upstream.close()
+        finally:
+            config.WARP_LEAK_FILE.unlink(missing_ok=True)
 
     def test_opencode_host_detection(self) -> None:
         self.assertTrue(config.is_pinned_host("api.opencode.ai"))

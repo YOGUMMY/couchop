@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import config, guard, keeper, proxy, resume, util, warp
 
 PROXY_ENV_KEYS = ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "NO_PROXY", "no_proxy")
+PROXY_URL_KEYS = ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy")
 NO_PROXY_VALUE = "127.0.0.1,localhost,::1"
+BIND_RETRY_SECONDS = 2.5
+RUN_WAIT_SECONDS = 1.0
+STALE_WIRE_RETRY_SECONDS = 30.0
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
@@ -20,7 +26,82 @@ def _log(message: str) -> None:
     util.append_log(config.LOG_FILE, message)
 
 
+# --- proxy supervision -------------------------------------------------------------
+
+class ProxySupervisor:
+    """Keep couchhop's local proxy bound, retrying whenever the port is temporarily unavailable."""
+
+    def __init__(self, port: int, bind=None, now=None, retry_seconds: float = BIND_RETRY_SECONDS) -> None:
+        self.port = port
+        self._bind = bind or proxy.start_proxy
+        self._now = now or time.monotonic
+        self.retry_seconds = max(0.05, float(retry_seconds))
+        self.server = None
+        self.error = ""
+        self._next_attempt = 0.0
+        self._logged_error = ""
+
+    @property
+    def bound(self) -> bool:
+        return bool(self.server is not None and self.server.is_alive())
+
+    def _drop_server(self) -> None:
+        server, self.server = self.server, None
+        if server is None:
+            return
+        if server.is_alive():
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+        try:
+            server.server_close()
+        except Exception:
+            pass
+
+    def ensure(self) -> bool:
+        now = self._now()
+        if self.server is not None and not self.server.is_alive():
+            _log(f"proxy listener on 127.0.0.1:{self.port} stopped — restarting")
+            self._drop_server()
+            self._next_attempt = 0.0
+        if self.bound:
+            return True
+        if now < self._next_attempt:
+            return False
+        self._next_attempt = now + self.retry_seconds
+        try:
+            server = self._bind(self.port)
+        except OSError as exc:
+            self.server = None
+            self.error = str(exc)
+            if self.error != self._logged_error:
+                self._logged_error = self.error
+                _log(
+                    f"cannot listen on 127.0.0.1:{self.port}: {exc} — "
+                    f"retrying every {self.retry_seconds:g}s"
+                )
+            return False
+        self.server = server
+        self.error = ""
+        self._logged_error = ""
+        _log(f"proxy listening on 127.0.0.1:{self.port}")
+        return True
+
+    def close(self) -> None:
+        self._drop_server()
+
+
 # --- run / stop --------------------------------------------------------------------
+
+def _prepare_shutdown() -> bool:
+    """Unwire OpenCode if it still points at couchhop; keep the service alive on failure."""
+    if not (_needs_unwire_for_stop(running=True) or _has_stale_dead_local_wire()):
+        return True
+    ok, message = unwire()
+    _log(("stop: " if ok else "stop failed: ") + message)
+    return ok
+
 
 def run(port: int) -> int:
     """Run proxy, keeper and guard until stopped (Ctrl+C, `couchhop stop`, or the UI's Quit)."""
@@ -35,52 +116,100 @@ def run(port: int) -> int:
         _log("already running — second start ignored")
         print("couchhop is already running")
         return 1
-    try:
-        server = proxy.start_proxy(port)
-    except OSError as exc:
-        _log(f"cannot listen on 127.0.0.1:{port}: {exc}")
-        print(f"couchhop: cannot listen on 127.0.0.1:{port}: {exc}")
-        return 2
 
     stop = threading.Event()
-    _log(f"couchhop {config.VERSION} up: proxy on 127.0.0.1:{port}, state in {config.HOME_DIR}")
-    print(f"couchhop up: proxy on 127.0.0.1:{port} (Ctrl+C to stop)")
-    threads = [
-        threading.Thread(target=keeper.keeper_loop, args=(stop,), name="keeper", daemon=True),
-        threading.Thread(target=guard.guard_loop, args=(stop, port), name="guard", daemon=True),
-    ]
-    for thread in threads:
-        thread.start()
+    supervisor = ProxySupervisor(port, retry_seconds=BIND_RETRY_SECONDS)
+    bound = supervisor.ensure()
+    _log(
+        f"couchhop {config.VERSION} starting: proxy target 127.0.0.1:{port}, "
+        f"state in {config.HOME_DIR}"
+    )
+    if bound:
+        print(f"couchhop up: proxy on 127.0.0.1:{port} (Ctrl+C to stop)")
+    else:
+        print(
+            f"couchhop: cannot listen on 127.0.0.1:{port}: {supervisor.error} — "
+            f"retrying every {BIND_RETRY_SECONDS:g}s"
+        )
+
+    util.write_heartbeat(proxy_up=bound, port=port, proxy_error=supervisor.error)
+    guard_thread: threading.Thread | None = None
+    if bound:
+        guard_thread = threading.Thread(
+            target=guard.guard_loop, args=(stop, port), name="guard", daemon=True
+        )
+        guard_thread.start()
+    threading.Thread(target=keeper.keeper_loop, args=(stop,), name="keeper", daemon=True).start()
+
+    def ensure_guard(up: bool) -> None:
+        nonlocal guard_thread
+        if up and guard_thread is None:
+            guard_thread = threading.Thread(
+                target=guard.guard_loop, args=(stop, port), name="guard", daemon=True
+            )
+            guard_thread.start()
+
+    stale_pending = not _recover_stale_wire()
+    next_stale_retry = time.monotonic() + STALE_WIRE_RETRY_SECONDS
     try:
         while not stop.is_set():
-            util.write_heartbeat()
-            if config.QUIT_FILE.exists():
-                _log("stop requested")
-                break
-            stop.wait(1.0)
-    except KeyboardInterrupt:
-        _log("interrupted")
+            try:
+                bound = supervisor.ensure()
+                ensure_guard(bound)
+                if stale_pending and time.monotonic() >= next_stale_retry:
+                    if _recover_stale_wire():
+                        stale_pending = False
+                    else:
+                        next_stale_retry = time.monotonic() + STALE_WIRE_RETRY_SECONDS
+                util.write_heartbeat(proxy_up=bound, port=port, proxy_error=supervisor.error)
+                if config.QUIT_FILE.exists():
+                    _log("stop requested")
+                    if _prepare_shutdown():
+                        break
+                    _log("keeping service up: could not unwire OpenCode before stop")
+                    try:
+                        config.QUIT_FILE.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                stop.wait(RUN_WAIT_SECONDS)
+            except KeyboardInterrupt:
+                _log("interrupted")
+                if _prepare_shutdown():
+                    break
+                _log("keeping service up: could not unwire OpenCode before stop")
+            except Exception as exc:
+                _log(f"service loop error: {exc}")
+                stop.wait(RUN_WAIT_SECONDS)
     finally:
         stop.set()
         try:
             config.QUIT_FILE.unlink(missing_ok=True)
         except OSError:
             pass
-        server.shutdown()
-        server.server_close()
+        supervisor.close()
         _log("stopped")
     return 0
 
 
 def stop(wait: float = 6.0) -> bool:
-    """Ask the running service to exit and wait for it. True when it is not running any more."""
+    """Unwire OpenCode, ask the service to exit and wait for it. False keeps the service alive."""
     util.ensure_dirs()
     if not util.is_running():
         try:
             config.QUIT_FILE.unlink(missing_ok=True)
         except OSError:
             pass
+        if _has_stale_dead_local_wire():
+            ok, message = unwire()
+            _log(("stop: " if ok else "stop failed: ") + message)
+            return ok
         return True
+
+    if _needs_unwire_for_stop(running=True) or _has_stale_dead_local_wire():
+        ok, message = unwire()
+        _log(("stop: " if ok else "stop failed: ") + message)
+        if not ok:
+            return False
     try:
         config.QUIT_FILE.write_text("stop", encoding="utf-8")
     except OSError:
@@ -88,11 +217,13 @@ def stop(wait: float = 6.0) -> bool:
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline and util.is_running():
         time.sleep(0.2)
-    try:
-        config.QUIT_FILE.unlink(missing_ok=True)
-    except OSError:
-        pass
-    return not util.is_running()
+    stopped = not util.is_running()
+    if stopped:
+        try:
+            config.QUIT_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return stopped
 
 
 def _python_windowless() -> str:
@@ -153,63 +284,171 @@ def wired_to() -> str:
     return str(value or "")
 
 
-def _restart_opencode() -> str:
-    cli = resume.find_opencode_cli()
-    if not cli:
-        return " (opencode CLI not found — restart OpenCode yourself)"
-    try:
-        rc, _ = util.run_hidden([cli, "service", "restart"], timeout=10.0)
-    except Exception:
-        rc = 1
-    return " (OpenCode service restarted)" if rc == 0 else " (restart OpenCode to apply)"
-
-
-def _write_service_env(mutate) -> tuple[bool, str]:
+def _load_service_cfg() -> tuple[bool, dict | None, str]:
     path = service_json_path()
-    cfg = util.read_json(path, {})
+    if not path.exists():
+        return False, {}, ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return True, None, f"could not read {path}: {exc}"
+    if not isinstance(data, dict):
+        return True, None, f"{path} is not a JSON object"
+    return True, data, ""
+
+
+def _proxy_env_values(cfg: dict | None) -> list[str]:
     if not isinstance(cfg, dict):
-        cfg = {}
+        return []
     env = cfg.get("env")
     if not isinstance(env, dict):
-        env = {}
-    mutate(env)
-    if env:
-        cfg["env"] = env
-    else:
-        cfg.pop("env", None)
-    if not util.write_json(path, cfg):
-        return False, f"could not write {path}"
-    return True, ""
+        return []
+    values: list[str] = []
+    for key in PROXY_URL_KEYS:
+        value = env.get(key)
+        if isinstance(value, str) and value.strip():
+            values.append(value.strip())
+    return values
+
+
+def _loopback_proxy_port(url: str) -> int | None:
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    try:
+        parsed = urlsplit(raw)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return None
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    if port is None or not 1 <= port <= 65535:
+        return None
+    return port
+
+
+def _needs_unwire_for_stop(running: bool) -> bool:
+    exists, cfg, error = _load_service_cfg()
+    if error or not exists or cfg is None:
+        return False
+    values = _proxy_env_values(cfg)
+    if running:
+        own_port = int(config.PROXY_PORT)
+        return any(_loopback_proxy_port(value) == own_port for value in values)
+    return any(
+        port is not None and not util.port_open(port)
+        for port in (_loopback_proxy_port(value) for value in values)
+    )
+
+
+def _has_stale_dead_local_wire() -> bool:
+    exists, cfg, error = _load_service_cfg()
+    if error or not exists or cfg is None:
+        return False
+    for value in _proxy_env_values(cfg):
+        port = _loopback_proxy_port(value)
+        if port is not None and not util.port_open(port):
+            return True
+    return False
+
+
+def _recover_stale_wire() -> bool:
+    if not _has_stale_dead_local_wire():
+        return True
+    _log("OpenCode service.json points at a dead local proxy — clearing stale wiring")
+    ok, message = unwire()
+    _log(("stale OpenCode wiring cleared: " if ok else "could not clear stale OpenCode wiring: ") + message)
+    return ok
+
+
+def _restart_opencode() -> tuple[bool, str]:
+    cli = resume.find_opencode_cli()
+    if not cli:
+        return False, " (opencode CLI not found — restart OpenCode yourself)"
+    try:
+        res = util.run_hidden([cli, "service", "restart"], timeout=10.0)
+        rc = res.returncode
+    except Exception as exc:
+        return False, f" (opencode service restart failed: {exc})"
+    if rc == 0:
+        return True, " (OpenCode service restarted)"
+    return False, " (opencode service restart failed — restart OpenCode yourself)"
 
 
 def wire(port: int | None = None) -> tuple[bool, str]:
     """Point OpenCode's background service at couchhop's local proxy."""
     port = config.PROXY_PORT if port is None else port
     proxy_url = f"http://127.0.0.1:{port}"
-
-    def mutate(env: dict) -> None:
-        for key in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+    exists, cfg, error = _load_service_cfg()
+    if error or cfg is None:
+        return False, error or f"could not read {service_json_path()}"
+    env = cfg.get("env")
+    if not isinstance(env, dict):
+        env = {}
+    changed = False
+    for key in PROXY_URL_KEYS:
+        if env.get(key) != proxy_url:
             env[key] = proxy_url
-        for key in ("NO_PROXY", "no_proxy"):
+            changed = True
+    for key in ("NO_PROXY", "no_proxy"):
+        if env.get(key) != NO_PROXY_VALUE:
             env[key] = NO_PROXY_VALUE
-
-    ok, error = _write_service_env(mutate)
-    if not ok:
-        return False, error
-    return True, f"OpenCode background service now uses {proxy_url}{_restart_opencode()}"
+            changed = True
+    if env:
+        cfg["env"] = env
+    else:
+        cfg.pop("env", None)
+    if not changed and exists:
+        return True, f"OpenCode background service already uses {proxy_url}"
+    if not util.write_json(service_json_path(), cfg):
+        return False, f"could not write {service_json_path()}"
+    restarted, restart_message = _restart_opencode()
+    if not restarted:
+        return False, f"wrote {proxy_url} to OpenCode service.json{restart_message}"
+    return True, f"OpenCode background service now uses {proxy_url}{restart_message}"
 
 
 def unwire() -> tuple[bool, str]:
     """Remove couchhop's proxy settings from OpenCode's background service (back to direct)."""
-
-    def mutate(env: dict) -> None:
-        for key in PROXY_ENV_KEYS:
-            env.pop(key, None)
-
-    ok, error = _write_service_env(mutate)
-    if not ok:
-        return False, error
-    return True, f"OpenCode background service is back on its normal connection{_restart_opencode()}"
+    path = service_json_path()
+    if not path.exists():
+        return True, "OpenCode background service is not wired (no service.json)"
+    try:
+        original_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return False, f"could not read {path}: {exc}"
+    exists, cfg, error = _load_service_cfg()
+    if error or cfg is None:
+        return False, error or f"could not read {path}"
+    if not exists:
+        return True, "OpenCode background service is not wired (no service.json)"
+    env = cfg.get("env")
+    if not isinstance(env, dict):
+        return True, "OpenCode background service is not wired"
+    changed = False
+    for key in PROXY_ENV_KEYS:
+        if key in env:
+            env.pop(key)
+            changed = True
+    if not changed:
+        return True, "OpenCode background service is not wired"
+    if env:
+        cfg["env"] = env
+    else:
+        cfg.pop("env", None)
+    if not util.write_json(path, cfg):
+        return False, f"could not write {path}"
+    restarted, restart_message = _restart_opencode()
+    if not restarted:
+        try:
+            path.write_text(original_text, encoding="utf-8")
+        except OSError:
+            pass
+        return False, f"removed couchhop proxy settings from OpenCode service.json{restart_message}"
+    return True, f"OpenCode background service is back on its normal connection{restart_message}"
 
 
 # --- autostart (HKCU Run, no admin needed) -----------------------------------------
@@ -298,6 +537,11 @@ def manual_hop(attempts: int = 8) -> tuple[str, str]:
 
 # --- status snapshot ---------------------------------------------------------------
 
+def _looks_like_port_in_use(error: str) -> bool:
+    low = (error or "").lower()
+    return "10048" in low or "in use" in low or "already in use" in low
+
+
 def snapshot() -> dict:
     """Collect a consistent picture of the current state for status/doctor/UI."""
     port = config.PROXY_PORT
@@ -317,6 +561,17 @@ def snapshot() -> dict:
     backoff_remaining = max(0.0, backoff_until - now) if backoff_until else 0.0
     wait_back_until = float(state.get("wait_back_until") or 0)
     wait_back_remaining = max(0.0, wait_back_until - now) if wait_back_until else 0.0
+    port_listening = util.port_open(port)
+    proxy_up = port_listening
+    proxy_error = ""
+    if running and isinstance(heartbeat, dict) and "proxy_up" in heartbeat:
+        hb_port = 0
+        try:
+            hb_port = int(heartbeat.get("port") or 0)
+        except (TypeError, ValueError):
+            hb_port = 0
+        proxy_up = bool(heartbeat.get("proxy_up")) and port_listening and hb_port in (0, port)
+        proxy_error = str(heartbeat.get("proxy_error") or "")
     return {
         "version": config.VERSION,
         "port": port,
@@ -324,7 +579,8 @@ def snapshot() -> dict:
         "running": running,
         "pid": pid,
         "heartbeat_age": util.heartbeat_age(),
-        "proxy_up": util.port_open(port),
+        "proxy_up": proxy_up,
+        "proxy_error": proxy_error,
         "warp_bin": bool(warp.find_warp_cli()),
         "warp_connected": connected,
         "warp_status": raw or "unavailable",
@@ -367,6 +623,8 @@ def protection_state(snap: dict) -> tuple[str, str]:
             return "red", f"port {snap.get('port')} is in use - stop OpenHop"
         return "red", "service stopped"
     if not snap.get("proxy_up"):
+        if _looks_like_port_in_use(str(snap.get("proxy_error") or "")):
+            return "red", f"port {snap.get('port')} is in use - stop OpenHop"
         return "red", "proxy is not listening"
     if not snap.get("warp_connected"):
         return "amber", "reconnecting WARP"

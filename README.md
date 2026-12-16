@@ -1,4 +1,4 @@
-# couchhop v1.4
+# couchhop v1.5
 
 A small, quiet IP hopper for OpenCode's free limit.
 

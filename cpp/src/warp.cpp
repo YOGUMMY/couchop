@@ -207,8 +207,18 @@ bool EnsureConnected(double wait) {
     Status(connected, raw);
     if (connected && ConfigOk(Settings())) return true;
     if (Lower(raw).find("connecting") != std::string::npos) {
-        if (WaitConnected(5.0) && ConfigOk(Settings())) return true;
+        auto graceDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (std::chrono::steady_clock::now() < graceDeadline) {
+            SleepMs(1000);
+            Status(connected, raw);
+            if (connected) {
+                if (ConfigOk(Settings())) return true;
+                break;
+            }
+            if (Lower(raw).find("connecting") == std::string::npos) break;
+        }
     }
+    if (IsPaused()) return false;  // the guard or a manual hop is changing the IP right now
     if (!ConfigOk(Settings())) {
         ApplyProxyMode();
         SleepMs(500);
@@ -216,6 +226,7 @@ bool EnsureConnected(double wait) {
     std::string out;
     RunWarp({"connect"}, out, 15000);
     if (WaitConnected(wait)) return true;
+    if (IsPaused()) return false;
     RunWarp({"disconnect"}, out, 15000);
     SleepMs(500);
     RunWarp({"tunnel", "endpoint", "reset"}, out, 15000);
@@ -226,7 +237,9 @@ bool EnsureConnected(double wait) {
     Status(connected, raw);
     std::string low = Lower(raw);
     if (low.find("registration missing") != std::string::npos || low.find("not registered") != std::string::npos) {
+        if (IsPaused()) return false;
         if (WaitForRegistration(3)) {
+            if (IsPaused()) return false;
             ApplyProxyMode();
             RunWarp({"connect"}, out, 15000);
             return WaitConnected(wait);

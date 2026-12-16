@@ -1,6 +1,8 @@
 // Local HTTP/CONNECT proxy on 127.0.0.1. OpenCode traffic goes out through WARP, or not at all.
 #include "proxy.h"
 
+#include "warp.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -193,9 +195,19 @@ static SOCKET OpenUpstream(const std::string& rawHost, int port, std::string& er
         return ConnectTcp(clean, port, 8, &err);
     }
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    std::string lastError = "no attempt made";
+    std::string lastError;
     while (true) {
+        if (warp::WarpPathLeaking()) {
+            noRealIp = true;
+            err = "WARP proxy is leaking the real address (warp=off); refusing OpenCode traffic";
+            return INVALID_SOCKET;
+        }
         for (int attempt = 0; attempt < 3; attempt++) {
+            if (warp::WarpPathLeaking()) {
+                noRealIp = true;
+                err = "WARP proxy is leaking the real address (warp=off); refusing OpenCode traffic";
+                return INVALID_SOCKET;
+            }
             std::string socksErr;
             SOCKET s = Socks5Connect(clean, port, 10, &socksErr);
             if (s != INVALID_SOCKET) return s;
@@ -207,7 +219,7 @@ static SOCKET OpenUpstream(const std::string& rawHost, int port, std::string& er
             continue;
         }
         noRealIp = true;
-        err = "WARP proxy unavailable (" + lastError + ")";
+        err = "WARP proxy unavailable (" + (lastError.empty() ? std::string("no attempt made") : lastError) + ")";
         return INVALID_SOCKET;
     }
 }
@@ -351,7 +363,7 @@ static void HandleClient(SOCKET client) {
         SOCKET upstream = OpenUpstream(host, port, err, noRealIp);
         if (upstream == INVALID_SOCKET) {
             if (noRealIp) {
-                LogThrottled(host, std::string("NoRealIpError: ") + kNoRealIpReason);
+                LogThrottled(host, std::string("NoRealIpError: ") + err);
                 SendError(client, 503, kNoRealIpReason);
             } else {
                 LogThrottled(host, err);
@@ -464,7 +476,7 @@ static void HandleClient(SOCKET client) {
     SOCKET upstream = OpenUpstream(host, port, err, noRealIp);
     if (upstream == INVALID_SOCKET) {
         if (noRealIp) {
-            LogThrottled(host, std::string("NoRealIpError: ") + kNoRealIpReason);
+            LogThrottled(host, std::string("NoRealIpError: ") + err);
             SendError(client, 503, kNoRealIpReason);
         } else {
             LogThrottled(host, err);

@@ -35,6 +35,8 @@ int CmdStatus() {
         proxyLine = "listening on 127.0.0.1:" + std::to_string(s.port);
     } else if (s.proxyUp) {
         proxyLine = "127.0.0.1:" + std::to_string(s.port) + " is in use by another process (original OpenHop?)";
+    } else if (s.running && !s.proxyError.empty()) {
+        proxyLine = "not listening on 127.0.0.1:" + std::to_string(s.port) + " (retrying: " + s.proxyError + ")";
     } else {
         proxyLine = "not listening on 127.0.0.1:" + std::to_string(s.port);
     }

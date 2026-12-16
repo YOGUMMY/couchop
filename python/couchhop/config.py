@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "couchhop"
-VERSION = "1.4"
+VERSION = "1.5"
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 IS_WINDOWS = os.name == "nt"

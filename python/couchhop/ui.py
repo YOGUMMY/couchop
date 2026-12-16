@@ -220,8 +220,20 @@ class App:
         self.note.configure(text="stopping…", fg=MUTED)
 
         def worker() -> None:
-            service.stop()
-            self.events.put(("close",))
+            try:
+                ok = service.stop()
+            except Exception as exc:
+                ok = False
+                self.events.put(("msg", f"could not stop the service: {exc}", False))
+                return
+            if ok:
+                self.events.put(("close",))
+            else:
+                self.events.put((
+                    "msg",
+                    "could not stop — OpenCode wiring could not be removed; service kept running — see logs",
+                    False,
+                ))
 
         threading.Thread(target=worker, daemon=True).start()
 

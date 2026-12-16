@@ -9,15 +9,20 @@ import threading
 import time
 import urllib.parse
 
-from . import config, util
+from . import config, util, warp
 
 IDLE_TIMEOUT = 900.0  # long-thinking models can be quiet for minutes
 NO_REAL_IP_REASON = "couchhop: WARP is not carrying OpenCode traffic right now - retry in a moment"
+PINNED_RETRY_DEADLINE = 30.0
+PINNED_SOCKS_TIMEOUT = 10.0
+PINNED_ATTEMPTS = 3
 
 # Bumped by util.bump_epoch() when the exit address changes. OpenCode tunnels opened before the bump
 # are closed, so the next request goes out on the new address instead of reusing the old one.
 EPOCH = {"v": 0}
 _ERR_LOGGED: dict[str, float] = {}
+_EPOCH_WATCH_LOCK = threading.Lock()
+_EPOCH_WATCH_STARTED = False
 
 
 def _log(message: str) -> None:
@@ -74,6 +79,10 @@ def socks5_connect(host: str, port: int, timeout: float = 10.0) -> socket.socket
         raise
 
 
+def _leak_refusal() -> NoRealIpError:
+    return NoRealIpError("WARP proxy is leaking the real address (warp=off); refusing OpenCode traffic")
+
+
 def _open_upstream(host: str, port: int) -> socket.socket:
     clean = (host or "").strip("[]").lower().split("%", 1)[0]
     if clean in ("127.0.0.1", "localhost", "::1"):
@@ -87,21 +96,27 @@ def _open_upstream(host: str, port: int) -> socket.socket:
             sock.settimeout(None)
             return sock
 
-    # Pinned (OpenCode) host: fail closed. While the guard is hopping WARP, hold the request until the
-    # new address is up instead of returning an error straight away.
-    deadline = time.monotonic() + 30.0
+    # Pinned (OpenCode) host: fail closed. Never tunnel through a leaking WARP path, and while the
+    # guard is hopping WARP hold the request until the new address is up instead of erroring at once.
+    deadline = time.monotonic() + PINNED_RETRY_DEADLINE
     last_error: Exception | None = None
     while True:
-        for attempt in range(3):
+        if warp.warp_path_leaking():
+            raise _leak_refusal()
+        for attempt in range(PINNED_ATTEMPTS):
+            if warp.warp_path_leaking():
+                raise _leak_refusal()
             try:
-                return socks5_connect(clean, port, timeout=10.0)
+                return socks5_connect(clean, port, timeout=PINNED_SOCKS_TIMEOUT)
             except OSError as exc:
                 last_error = exc
-                if attempt < 2:
+                if attempt + 1 < PINNED_ATTEMPTS:
                     time.sleep(0.8)
         if util.is_paused() and time.monotonic() < deadline:
             time.sleep(0.5)
             continue
+        if last_error is None:
+            raise _leak_refusal()
         raise NoRealIpError(f"WARP proxy unavailable ({type(last_error).__name__}: {last_error})")
 
 
@@ -218,8 +233,8 @@ class _Handler(socketserver.StreamRequestHandler):
                     return
             try:
                 upstream = _open_upstream(host, port)
-            except NoRealIpError:
-                _reason(host, ConnectionError(NO_REAL_IP_REASON))
+            except NoRealIpError as exc:
+                _reason(host, exc)
                 self._fail(503, NO_REAL_IP_REASON)
                 return
             except OSError as exc:
@@ -244,8 +259,8 @@ class _Handler(socketserver.StreamRequestHandler):
             path = f"{path}?{parsed.query}"
         try:
             upstream = _open_upstream(host, port)
-        except NoRealIpError:
-            _reason(host, ConnectionError(NO_REAL_IP_REASON))
+        except NoRealIpError as exc:
+            _reason(host, exc)
             self._fail(503, NO_REAL_IP_REASON)
             return
         except OSError as exc:
@@ -282,6 +297,10 @@ class _Server(socketserver.ThreadingTCPServer):
     def handle_error(self, request, client_address) -> None:
         pass  # client resets are normal; real failures are logged where they happen
 
+    def is_alive(self) -> bool:
+        thread = getattr(self, "_serve_thread", None)
+        return bool(thread is not None and thread.is_alive())
+
 
 def _watch_epoch() -> None:
     while True:
@@ -291,11 +310,22 @@ def _watch_epoch() -> None:
             EPOCH["v"] = value
 
 
+def _ensure_epoch_watcher() -> None:
+    global _EPOCH_WATCH_STARTED
+    with _EPOCH_WATCH_LOCK:
+        if _EPOCH_WATCH_STARTED:
+            return
+        _EPOCH_WATCH_STARTED = True
+    threading.Thread(target=_watch_epoch, name="epoch-watch", daemon=True).start()
+
+
 def start_proxy(port: int | None = None) -> _Server:
     """Bind the proxy on 127.0.0.1:port, start serving in the background and return the server."""
     port = config.PROXY_PORT if port is None else port
     EPOCH["v"] = util.read_epoch()  # an old bump must not close the first tunnels
     server = _Server(("127.0.0.1", port), _Handler)
-    threading.Thread(target=server.serve_forever, name="proxy", daemon=True).start()
-    threading.Thread(target=_watch_epoch, name="epoch-watch", daemon=True).start()
+    thread = threading.Thread(target=server.serve_forever, name=f"proxy-{port}", daemon=True)
+    server._serve_thread = thread  # type: ignore[attr-defined]
+    thread.start()
+    _ensure_epoch_watcher()
     return server

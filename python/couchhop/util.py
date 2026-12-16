@@ -130,8 +130,13 @@ def is_running(name: str = config.MUTEX_NAME) -> bool:
 
 # --- heartbeat ---------------------------------------------------------------------
 
-def write_heartbeat() -> None:
-    write_json(config.HEARTBEAT_FILE, {"pid": os.getpid(), "at": time.time()})
+def write_heartbeat(proxy_up: bool | None = None, port: int | None = None, proxy_error: str = "") -> None:
+    data: dict = {"pid": os.getpid(), "at": time.time()}
+    if proxy_up is not None and port:
+        data["proxy_up"] = bool(proxy_up)
+        data["port"] = int(port)
+        data["proxy_error"] = proxy_error
+    write_json(config.HEARTBEAT_FILE, data)
 
 
 def heartbeat_age() -> float | None:

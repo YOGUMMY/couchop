@@ -21,7 +21,7 @@
 namespace ch {
 
 struct Config {
-    static constexpr const char* kVersion = "1.4";
+    static constexpr const char* kVersion = "1.5";
     static constexpr int kWarpProxyPort = 40000;
     static int g_proxyPort;
 
@@ -98,7 +98,7 @@ void CloseSocket(SOCKET s);
 
 bool AcquireSingleInstance();
 bool IsRunning();
-void WriteHeartbeat();
+void WriteHeartbeat(bool proxyUp = false, int port = 0, const std::string& proxyError = "");
 double HeartbeatAge(bool* known);
 void WritePause(double seconds, const std::string& reason);
 void ClearPause();

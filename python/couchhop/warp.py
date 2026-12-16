@@ -149,15 +149,27 @@ def ensure_connected(wait: float = 12.0) -> bool:
     connected, raw = status()
     if connected and config_ok():
         return True
-    if "connecting" in raw.lower():
-        if wait_connected(5.0) and config_ok():
-            return True
+    if "connecting" in (raw or "").lower():
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            time.sleep(1.0)
+            connected, raw = status()
+            if connected:
+                if config_ok():
+                    return True
+                break
+            if "connecting" not in (raw or "").lower():
+                break
+    if util.is_paused():
+        return False  # the guard or a manual hop is changing the IP right now
     if not config_ok():
         apply_proxy_mode()
         time.sleep(0.5)
     run_warp(["connect"])
     if wait_connected(wait):
         return True
+    if util.is_paused():
+        return False
     run_warp(["disconnect"])
     time.sleep(0.5)
     run_warp(["tunnel", "endpoint", "reset"])
@@ -167,9 +179,13 @@ def ensure_connected(wait: float = 12.0) -> bool:
     if wait_connected(wait):
         return True
     _, raw_now = status()
-    low = raw_now.lower()
+    low = (raw_now or "").lower()
     if "registration missing" in low or "not registered" in low:
+        if util.is_paused():
+            return False
         if _wait_for_registration(3):
+            if util.is_paused():
+                return False
             apply_proxy_mode()
             run_warp(["connect"])
             return wait_connected(wait)
