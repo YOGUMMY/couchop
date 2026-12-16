@@ -173,14 +173,22 @@ std::wstring Config::homeDir() {
     return EnvOr(L"COUCHHOP_HOME", JoinPath(LocalAppData(), L"couchhop"));
 }
 std::wstring Config::stateDir() { return JoinPath(homeDir(), L"state"); }
+std::wstring Config::guardDir() { return JoinPath(stateDir(), L"guard"); }
 std::wstring Config::logDir() { return JoinPath(homeDir(), L"logs"); }
-std::wstring Config::continueDir() { return JoinPath(homeDir(), L"continue"); }
+std::wstring Config::continueDir() { return JoinPath(guardDir(), L"continue"); }
 std::wstring Config::logFile() { return JoinPath(logDir(), L"couchhop.log"); }
 std::wstring Config::heartbeatFile() { return JoinPath(stateDir(), L"heartbeat.json"); }
 std::wstring Config::guardStateFile() { return JoinPath(stateDir(), L"guard.json"); }
 std::wstring Config::epochFile() { return JoinPath(stateDir(), L"epoch"); }
 std::wstring Config::pauseFile() { return JoinPath(stateDir(), L"pause.json"); }
 std::wstring Config::quitFile() { return JoinPath(stateDir(), L"quit"); }
+std::wstring Config::warpLeakFile() { return JoinPath(stateDir(), L"warp_leak.json"); }
+std::wstring Config::probeStateFile() { return JoinPath(guardDir(), L"ip_probe.json"); }
+std::wstring Config::probeDir() { return JoinPath(guardDir(), L"ip-test"); }
+std::wstring Config::probeLogFile() { return JoinPath(guardDir(), L"ip_probe.log"); }
+std::wstring Config::resumeResultFile() { return JoinPath(guardDir(), L"resume_result.json"); }
+std::wstring Config::kickFile() { return JoinPath(guardDir(), L"kick"); }
+std::wstring Config::rescueFile() { return JoinPath(guardDir(), L"rescue"); }
 std::wstring Config::opencodeDir() {
     return EnvOr(L"COUCHHOP_OPENCODE_DIR", JoinPath(JoinPath(UserProfile(), L".local"), L"share\\opencode"));
 }
@@ -234,6 +242,7 @@ bool MakeDirs(const std::wstring& path) {
 void EnsureDirs() {
     MakeDirs(Config::homeDir());
     MakeDirs(Config::stateDir());
+    MakeDirs(Config::guardDir());
     MakeDirs(Config::logDir());
     MakeDirs(Config::continueDir());
 }
@@ -639,6 +648,14 @@ void SleepMs(int ms) {
     if (ms > 0) Sleep((DWORD)ms);
 }
 
+void SleepSeconds(double seconds) {
+    if (seconds > 0.0) SleepMs((int)(seconds * 1000.0 + 0.5));
+}
+
+double NextFreeReset(double nowSec) {
+    return (double)((int64_t)(nowSec / 86400.0) + 1) * 86400.0 + 3900.0;
+}
+
 std::string FormatAge(double seconds, bool known) {
     if (!known) return "never";
     if (seconds < 0) seconds = 0;
@@ -656,6 +673,8 @@ std::string TodayKey() {
     strftime(buf, sizeof(buf), "%Y-%m-%d", &g);
     return buf;
 }
+
+std::string UtcDayKey() { return TodayKey(); }
 
 std::string UtcNowStamp() {
     SYSTEMTIME st{};

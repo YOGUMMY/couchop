@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import socketserver
@@ -19,10 +20,14 @@ os.environ["COUCHHOP_OPENCODE_DIR"] = str(_TMP / "opencode")
 os.environ["COUCHHOP_OPENCODE_LOG"] = str(_TMP / "opencode" / "log" / "opencode.log")
 os.environ.pop("COUCHHOP_PORT", None)
 
-from couchhop import config, guard, proxy, resume, util, warp  # noqa: E402
+from couchhop import config, guard, probe, proxy, resume, util, warp  # noqa: E402
 
 SID_A = "ses_d84d87b58ffexkg0cQuMt4xE3p"
 SID_B = "ses_d84ffd8ddffes41XTrtI81f6dx"
+SID_PROBE = "ses_d811b863bffeMBr1PABpq4NIGc"
+IP_OLD = "2a09:bac1:55e0:8::46a:1b"
+IP_NEW = "2a09:bac2:1111:1::9"
+IP_NEW2 = "2a09:bacc:3333:3::1"
 
 
 def wall_line(sid: str) -> str:
@@ -45,15 +50,72 @@ class FakeClock:
         self.t += seconds
 
 
+class FakeProc:
+    def __init__(self, *args, **kwargs) -> None:
+        self.args = args
+        self.kwargs = kwargs
+        self._alive = True
+
+    def poll(self):
+        return None if self._alive else 0
+
+    def kill(self) -> None:
+        self._alive = False
+
+
+def make_hop(responses: list[str], calls: list | None = None):
+    it = iter(responses)
+
+    def hop(*_args):
+        if calls is not None:
+            calls.append(1)
+        return next(it)
+
+    return hop
+
+
+def create_opencode_db(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    con = sqlite3.connect(str(path))
+    con.executescript(
+        """
+        CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY, directory TEXT, title TEXT,
+            time_updated INTEGER, time_archived INTEGER, model TEXT
+        );
+        CREATE TABLE session_message (
+            id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+            time_created INTEGER, data TEXT, seq INTEGER
+        );
+        """
+    )
+    return con
+
+
+def guard_env(con: sqlite3.Connection | None = None):
+    """Context patches shared by guard tests: no real locking/draft DB, instant sleep."""
+    stack = [
+        mock.patch("couchhop.resume.clear_client_locks", return_value=0),
+        mock.patch("couchhop.guard.time.sleep", return_value=None),
+    ]
+    return stack
+
+
 class AttackTools(unittest.TestCase):
     def setUp(self) -> None:
         config.OPENCODE_LOG.parent.mkdir(parents=True, exist_ok=True)
-        for path in (config.GUARD_STATE_FILE, config.EPOCH_FILE, config.PAUSE_FILE):
+        for path in (
+            config.GUARD_STATE_FILE, config.PROBE_STATE_FILE, config.PROBE_LOG_FILE,
+            config.WARP_LEAK_FILE, config.RESUME_RESULT_FILE, config.EPOCH_FILE,
+            config.PAUSE_FILE, config.KICK_FILE, config.RESCUE_FILE,
+        ):
             path.unlink(missing_ok=True)
         self.saved_log = config.OPENCODE_LOG
         self.saved_dir = config.OPENCODE_DIR
         self.log_path = _TMP / f"log-{self.id().split('.')[-1]}.log"
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.log_path.unlink(missing_ok=True)
         config.OPENCODE_LOG = self.log_path
 
     def tearDown(self) -> None:
@@ -63,6 +125,11 @@ class AttackTools(unittest.TestCase):
     def append(self, text: str) -> None:
         with self.log_path.open("a", encoding="utf-8") as fh:
             fh.write(text)
+
+    def patch_stack(self, *patches):
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
 
 
 class PrefixTests(unittest.TestCase):
@@ -83,6 +150,14 @@ class PrefixTests(unittest.TestCase):
         self.assertEqual(warp.normalize_prefix(""), "")
         self.assertEqual(warp.normalize_prefix("not-an-ip"), "")
 
+    def test_cloudflare_ranges(self) -> None:
+        self.assertTrue(warp.is_cloudflare_v6("2a09:bac1:55e0:8::1"))
+        self.assertTrue(warp.is_cloudflare_v6("2606:4700:4700::1111"))
+        self.assertTrue(warp.is_cloudflare_v6("104.16.1.1"))
+        self.assertFalse(warp.is_cloudflare_v6("8.8.8.8"))
+        self.assertFalse(warp.is_cloudflare_v6("2001:db8::1"))
+        self.assertFalse(warp.is_cloudflare_v6("fe80::1"))
+
 
 class ScanTests(unittest.TestCase):
     def test_finds_wall_and_sessions(self) -> None:
@@ -100,136 +175,123 @@ class ScanTests(unittest.TestCase):
         self.assertTrue(wall)
         self.assertEqual(sessions, [])
 
+    def test_provider_free_limit_alone_is_not_a_wall(self) -> None:
+        # Compaction summaries quote past errors; only the plain quota phrases count.
+        wall, sessions = guard.scan_text('level=ERROR message="old provider.free-limit was hit"\n')
+        self.assertFalse(wall)
+        self.assertEqual(sessions, [])
+
 
 class GuardTests(AttackTools):
-    def ok_hop(self, responses: list[str], calls: list[str]):
-        it = iter(responses)
-
-        def hop(old_prefix: str) -> str:
-            calls.append(old_prefix)
-            return next(it)
-
-        return hop
+    def make_guard(self, clock, hop, *, egress=lambda timeout=6.0: IP_OLD,
+                   resume_fn=None, check_ip_verdict=probe.WORKS, last_back=0.0):
+        if resume_fn is None:
+            resume_fn = lambda sids, port: 0  # noqa: E731
+        self.patch_stack(
+            mock.patch("couchhop.guard.probe.check_ip",
+                       return_value=(check_ip_verdict, "it answered")),
+            mock.patch("couchhop.guard.probe.last_back_at", return_value=last_back),
+            *guard_env(),
+        )
+        return guard.Guard(4321, hop=hop, egress=egress, resume_fn=resume_fn, now=clock)
 
     def test_old_wall_before_start_is_ignored(self) -> None:
         self.append(wall_line(SID_A))
-        calls: list[str] = []
-        g = guard.Guard(4321, hop=lambda prefix: "x", egress=lambda timeout=6.0: "", resume_fn=lambda s, p: 0, now=FakeClock())
+        clock = FakeClock()
+        calls: list = []
+        g = self.make_guard(clock, make_hop([], calls))
         self.assertEqual(g.state["offset"], self.log_path.stat().st_size)
         self.assertFalse(g.tick())
         self.assertEqual(calls, [])
 
-    def test_rotates_and_resumes(self) -> None:
+    def test_rotates_tests_ip_and_resumes(self) -> None:
         self.append("old line\n")
         clock = FakeClock()
-        hop_calls: list[str] = []
+        hop_calls: list = []
         resume_calls: list[tuple[list[str], int]] = []
-        g = guard.Guard(
-            4321,
-            hop=self.ok_hop(["2a09:bac2:1111:1::9"], hop_calls),
-            egress=lambda timeout=6.0: "2a09:bac1:55e0:8::46a:1b",
+        g = self.make_guard(
+            clock, make_hop([IP_NEW], hop_calls),
             resume_fn=lambda sids, port: resume_calls.append((sids, port)) or len(sids),
-            now=clock,
         )
         self.append(wall_line(SID_A))
-        with mock.patch("couchhop.guard.time.sleep", return_value=None):
-            kicked = g.tick()
-        self.assertTrue(kicked)
-        self.assertEqual(hop_calls, ["2a09:bac1:55e0:8::"])
+        self.assertTrue(g.tick())
+        self.assertEqual(len(hop_calls), 1)
         self.assertEqual(resume_calls, [([SID_A], 4321)])
         self.assertEqual(g.state["hops"], 1)
         self.assertEqual(g.state["day_hops"], 1)
+        self.assertEqual(g.state["good_hops"], 1)
         self.assertEqual(g.state["pending"], {})
-        self.assertEqual(g.state["current"], "2a09:bac2:1111:1::9")
-        self.assertIn("2a09:bac1:55e0:8::", g.state["burnt"])
+        self.assertEqual(g.state["current"], IP_NEW)
+        self.assertIn("2a09:bac1:55e0:8::", g.state["burnt_until"])
+        self.assertNotIn("burnt", g.state)
         self.assertNotEqual(util.read_epoch(), 0)
-        # a second tick without new walls does nothing
         self.assertFalse(g.tick())
         self.assertEqual(len(hop_calls), 1)
 
     def test_same_prefix_and_burnt_are_skipped(self) -> None:
         self.append("old line\n")
         clock = FakeClock()
-        hop_calls: list[str] = []
+        hop_calls: list = []
         resume_calls: list = []
-        g = guard.Guard(
-            4321,
-            hop=self.ok_hop([
-                "2a09:bac1:55e0:8::46a:99",   # same /64 as the old address: rejected
-                "2a09:bac9:9999:9::77",       # already burnt today: rejected
-                "2a09:bacc:3333:3::1",        # fresh: accepted
-            ], hop_calls),
-            egress=lambda timeout=6.0: "2a09:bac1:55e0:8::46a:1b",
+        g = self.make_guard(
+            clock, make_hop([IP_OLD, "2a09:bac9:9999:9::77", IP_NEW2], hop_calls),
             resume_fn=lambda sids, port: resume_calls.append(sids) or len(sids),
-            now=clock,
         )
-        g.state["burnt"] = ["2a09:bac9:9999:9::"]
+        g.state["burnt_until"] = {"2a09:bac9:9999:9::": clock() + 10_000}
         self.append(wall_line(SID_A))
-        with mock.patch("couchhop.guard.time.sleep", return_value=None):
-            self.assertTrue(g.tick())
+        self.assertTrue(g.tick())
         self.assertEqual(len(hop_calls), 3)
-        self.assertEqual(g.state["current"], "2a09:bacc:3333:3::1")
+        self.assertEqual(g.state["current"], IP_NEW2)
         self.assertEqual(resume_calls, [[SID_A]])
-        self.assertIn("2a09:bac9:9999:9::", g.state["burnt"])
+        self.assertIn("2a09:bac9:9999:9::", g.state["burnt_until"])
+        self.assertIn("2a09:bac1:55e0:8::", g.state["burnt_until"])
 
     def test_failed_hop_keeps_pending_and_waits_cooldown(self) -> None:
         self.append("old line\n")
         clock = FakeClock()
-        hop_calls: list[str] = []
-        g = guard.Guard(
-            4321,
-            hop=self.ok_hop(["", ""], hop_calls),
-            egress=lambda timeout=6.0: "2a09:bac1:55e0:8::46a:1b",
-            resume_fn=lambda sids, port: 0,
-            now=clock,
-        )
+        hop_calls: list = []
+        g = self.make_guard(clock, make_hop([""] * 30, hop_calls))
         self.append(wall_line(SID_A))
-        self.assertTrue(g.tick())          # one rotation = up to MAX_HOPS attempts, all failed
+        self.assertTrue(g.tick())          # 8 tries + one recycle try, all failed
         self.assertEqual(g.state["hops"], 0)
         self.assertEqual(list(g.state["pending"]), [SID_A])
-        self.assertEqual(len(hop_calls), guard.MAX_HOPS)
+        self.assertEqual(len(hop_calls), guard.MAX_HOP_TRIES + 1)
         clock.advance(10)
-        self.assertFalse(g.tick())         # still in cooldown
-        self.assertEqual(len(hop_calls), guard.MAX_HOPS)
+        self.assertFalse(g.tick())         # no new wall lines
+        self.assertEqual(len(hop_calls), guard.MAX_HOP_TRIES + 1)
         clock.advance(70)
+        self.append(wall_line(SID_A))
         self.assertTrue(g.tick())          # cooldown over: try again
-        self.assertEqual(len(hop_calls), guard.MAX_HOPS * 2)
+        self.assertEqual(len(hop_calls), (guard.MAX_HOP_TRIES + 1) * 2)
 
-    def test_wall_without_session_resumes_latest(self) -> None:
+    def test_wall_without_session_rotates(self) -> None:
         self.append("old line\n")
         clock = FakeClock()
-        g = guard.Guard(
-            4321,
-            hop=self.ok_hop(["2a09:bac2:1111:1::9"], []),
-            egress=lambda timeout=6.0: "2a09:bac1:55e0:8::46a:1b",
-            resume_fn=lambda sids, port: 1,
-            now=clock,
+        resume_calls: list = []
+        g = self.make_guard(
+            clock, make_hop([IP_NEW], []),
+            resume_fn=lambda sids, port: resume_calls.append((sids, port)) or 1,
         )
         self.append('level=ERROR message="Free usage limit reached"\n')
-        with mock.patch("couchhop.guard.time.sleep", return_value=None), \
-                mock.patch("couchhop.guard.resume.latest_session", return_value=SID_B):
-            self.assertTrue(g.tick())
+        self.assertTrue(g.tick())
         self.assertEqual(g.state["pending"], {})
         self.assertEqual(g.state["hops"], 1)
+        self.assertEqual(resume_calls, [([], 4321)])
 
     def test_straggler_chat_gets_continue_without_new_hop(self) -> None:
         self.append("old line\n")
         clock = FakeClock()
-        hop_calls: list[str] = []
+        hop_calls: list = []
         resume_calls: list = []
-        g = guard.Guard(
-            4321,
-            hop=self.ok_hop(["2a09:bac2:1111:1::9", "2a09:bac3:2222:2::9"], hop_calls),
-            egress=lambda timeout=6.0: "2a09:bac1:55e0:8::46a:1b",
+        g = self.make_guard(
+            clock, make_hop([IP_NEW, IP_NEW2], hop_calls),
             resume_fn=lambda sids, port: resume_calls.append(sids) or len(sids),
-            now=clock,
         )
         self.append(wall_line(SID_A))
-        with mock.patch("couchhop.guard.time.sleep", return_value=None):
-            self.assertTrue(g.tick())
+        self.assertTrue(g.tick())
         self.assertEqual(len(hop_calls), 1)
+        self.assertEqual(resume_calls, [[SID_A]])
 
-        # another tab's wall line arrives 5s later: same old wall, just continue it on the new address
         clock.advance(5)
         self.append(wall_line(SID_B))
         self.assertFalse(g.tick())
@@ -237,32 +299,360 @@ class GuardTests(AttackTools):
         self.assertEqual(resume_calls, [[SID_A], [SID_B]])
         self.assertEqual(g.state["pending"], {})
 
-        # the same chat hits the limit again on the new address: that address is spent, hop again
         clock.advance(2)
         self.append(wall_line(SID_B))
         self.assertFalse(g.tick())         # hunting gap: only 7s since the hop
         self.assertEqual(len(hop_calls), 1)
-        clock.advance(6)
-        with mock.patch("couchhop.guard.time.sleep", return_value=None):
-            self.assertTrue(g.tick())
+        clock.advance(5)
+        self.append(wall_line(SID_B))
+        self.assertTrue(g.tick())
         self.assertEqual(len(hop_calls), 2)
         self.assertEqual(resume_calls[-1], [SID_B])
         self.assertEqual(g.state["hops"], 2)
 
-    def test_partial_log_line_waits_for_newline(self) -> None:
+    def test_probe_spent_leaves_chat_waiting_then_hunts(self) -> None:
         self.append("old line\n")
-        g = guard.Guard(4321, hop=lambda p: "x", egress=lambda timeout=6.0: "", resume_fn=lambda s, p: 0, now=FakeClock())
-        size_before = self.log_path.stat().st_size
-        partial = wall_line(SID_A).rstrip("\n")
-        self.append(partial)
-        wall, sessions = g.scan_log()
-        self.assertFalse(wall)
-        self.assertEqual(g.state["offset"], size_before)
-        self.append("\n")
-        wall, sessions = g.scan_log()
-        self.assertTrue(wall)
-        self.assertEqual(sessions, [SID_A])
-        self.assertEqual(g.state["offset"], self.log_path.stat().st_size)
+        clock = FakeClock()
+        hop_calls: list = []
+        resume_calls: list = []
+        self.patch_stack(
+            mock.patch("couchhop.guard.probe.check_ip",
+                       side_effect=[(probe.SPENT, "its free messages are used up (back around ?)"),
+                                    (probe.WORKS, "it answered")]),
+            mock.patch("couchhop.guard.probe.last_back_at", return_value=0.0),
+            *guard_env(),
+        )
+        g = guard.Guard(
+            4321, hop=make_hop([IP_NEW, IP_NEW2], hop_calls),
+            egress=lambda timeout=6.0: IP_OLD,
+            resume_fn=lambda sids, port: resume_calls.append(sids) or len(sids),
+            now=clock,
+        )
+        self.append(wall_line(SID_A))
+        self.assertTrue(g.tick())
+        self.assertEqual(g.state["probe_spent"], g.state["last_ok_hop"])
+        self.assertEqual(resume_calls, [])
+        self.assertIn(SID_A, g.state["pending"])
+        self.assertEqual(g.state["hops"], 1)
+
+        self.assertFalse(g.tick())         # probe wall seen; hunting gap not reached yet
+        self.assertEqual(len(hop_calls), 1)
+        self.assertEqual(g.state["failed_hops"], 1)
+        clock.advance(guard.HUNT_GAP_SECONDS)
+        self.assertTrue(g.tick())
+        self.assertEqual(len(hop_calls), 2)
+        self.assertEqual(resume_calls, [[SID_A]])
+        self.assertEqual(g.state["hops"], 2)
+        self.assertEqual(g.state["current"], IP_NEW2)
+
+    def test_probe_spent_with_near_back_time_waits_instead_of_hopping(self) -> None:
+        self.append("old line\n")
+        clock = FakeClock()
+        hop_calls: list = []
+        resume_calls: list = []
+        back = clock() + 60
+        self.patch_stack(
+            mock.patch("couchhop.guard.probe.check_ip",
+                       side_effect=[(probe.SPENT, "used up"), (probe.WORKS, "it answered")]),
+            mock.patch("couchhop.guard.probe.last_back_at", return_value=back),
+            *guard_env(),
+        )
+        g = guard.Guard(
+            4321, hop=make_hop([IP_NEW], hop_calls),
+            egress=lambda timeout=6.0: IP_OLD,
+            resume_fn=lambda sids, port: resume_calls.append(sids) or len(sids),
+            now=clock,
+        )
+        self.append(wall_line(SID_A))
+        self.assertTrue(g.tick())
+        self.assertIn("wait_back_until", g.state)
+        self.assertEqual(g.state["wait_back_until"], back + guard.BACK_MARGIN_SECONDS)
+        self.assertNotIn("probe_spent", g.state)
+        self.assertEqual(resume_calls, [])
+        self.assertIn(SID_A, g.state["pending"])
+
+        clock.advance(10)
+        self.assertFalse(g.tick())         # still waiting for the address to come back
+        self.assertEqual(len(hop_calls), 1)
+        clock.advance(guard.WAIT_FOR_BACK_SECONDS)
+        self.assertFalse(g.tick())         # expiry triggers a fresh test, no new hop
+        self.assertEqual(len(hop_calls), 1)
+        self.assertEqual(resume_calls, [[SID_A]])
+        self.assertNotIn("wait_back_until", g.state)
+        self.assertNotIn("wait_back_hop", g.state)
+
+    def test_probe_unknown_resumes_directly_and_is_uncounted_on_rewall(self) -> None:
+        self.append("old line\n")
+        clock = FakeClock()
+        resume_calls: list = []
+        g = self.make_guard(
+            clock, make_hop([IP_NEW], []),
+            resume_fn=lambda sids, port: resume_calls.append(sids) or len(sids),
+            check_ip_verdict=probe.UNKNOWN,
+        )
+        self.append(wall_line(SID_A))
+        self.assertTrue(g.tick())
+        self.assertEqual(resume_calls, [[SID_A]])
+        self.assertEqual(g.state["good_hops"], 1)
+        self.assertEqual(g.state["good_unverified"], g.state["last_ok_hop"])
+        limit = guard.Guard._note_wall(g, g.state, int(clock()) + 1)
+        self.assertFalse(limit)
+        self.assertEqual(g.state["good_hops"], 0)
+        self.assertNotIn("good_unverified", g.state)
+
+    def test_backoff_pauses_then_end_pause_tries_pending(self) -> None:
+        self.append("old line\n")
+        clock = FakeClock()
+        hop_calls: list = []
+        resume_calls: list = []
+        g = self.make_guard(
+            clock, make_hop([IP_NEW], hop_calls),
+            resume_fn=lambda sids, port: resume_calls.append(sids) or len(sids),
+        )
+        g.state["last_ok_hop"] = int(clock()) - 10
+        g.state["failed_hops"] = guard.FAILED_HOPS_MAX - 1
+        g.state["pending"] = {SID_A: clock()}
+        self.append(wall_line(SID_A))
+        self.assertFalse(g.tick())
+        self.assertEqual(g.state["failed_hops"], guard.FAILED_HOPS_MAX)
+        self.assertEqual(g.state["backoff_until"], int(clock()) + int(guard.BACKOFF_SECONDS))
+        self.assertEqual(len(hop_calls), 0)
+        self.assertIn(SID_A, g.state["pending"])
+
+        clock.advance(guard.BACKOFF_SECONDS + 1)
+        self.assertTrue(g.tick())
+        self.assertEqual(g.state["backoff_until"], 0)
+        self.assertEqual(g.state["failed_hops"], 0)
+        self.assertEqual(len(hop_calls), 1)
+        self.assertEqual(resume_calls, [[SID_A]])
+        self.assertEqual(g.state["pending"], {})
+
+    def test_rescue_stuck_session_at_start(self) -> None:
+        data_dir = _TMP / f"rescue-{self.id().split('.')[-1]}"
+        clock = FakeClock()
+        con = create_opencode_db(data_dir / "opencode.db")
+        con.execute("INSERT INTO session_v2 VALUES (?, ?, ?, ?, NULL, ?)",
+                    (SID_A, str(_TMP), "stuck", 1, None))
+        created = int(clock() * 1000) - 5000
+        con.execute("INSERT INTO session_message VALUES ('m1', ?, 'idle', ?, ?, 1)",
+                    (SID_A, created, '{"error":{"type":"provider.free-limit"}}'))
+        con.commit()
+        con.close()
+        self.append("old line\n")
+        hop_calls: list = []
+        resume_calls: list = []
+        self.patch_stack(
+            mock.patch.object(config, "OPENCODE_DIR", data_dir),
+            mock.patch("couchhop.guard.probe.check_ip", return_value=(probe.WORKS, "it answered")),
+            mock.patch("couchhop.guard.probe.last_back_at", return_value=0.0),
+            *guard_env(),
+        )
+        g = guard.Guard(
+            4321, hop=make_hop([IP_NEW], hop_calls),
+            egress=lambda timeout=6.0: IP_OLD,
+            resume_fn=lambda sids, port: resume_calls.append(sids) or len(sids),
+            now=clock,
+        )
+        self.assertTrue(g._rescue_stuck_at_start(g.state))
+        self.assertEqual(len(hop_calls), 1)
+        self.assertEqual(resume_calls, [[SID_A]])
+        self.assertEqual(g.state["pending"], {})
+        self.assertEqual(g.state["last_hop"], int(clock()))
+
+    def test_probe_chat_wall_lines_are_ignored(self) -> None:
+        self.append("old line\n")
+        clock = FakeClock()
+        hop_calls: list = []
+        g = self.make_guard(
+            clock, make_hop([IP_NEW], hop_calls),
+            resume_fn=lambda sids, port: len(sids),
+        )
+        util.write_json(config.PROBE_STATE_FILE, {"recent": [SID_B]})
+        self.append(wall_line(SID_B))
+        self.assertFalse(g.tick())
+        self.assertEqual(len(hop_calls), 0)
+        self.append(wall_line(SID_A))
+        self.assertTrue(g.tick())
+        self.assertEqual(g.state["pending"], {})
+        self.assertEqual(g.state["hops"], 1)
+
+    def test_burnt_until_expires_and_free_limit_back_uses_retry_after(self) -> None:
+        self.append("old line\n")
+        clock = FakeClock()
+        g = self.make_guard(clock, make_hop([IP_NEW], []))
+        g._blacklist_add(g.state, IP_OLD)
+        self.assertTrue(g._is_burnt(g.state, IP_OLD))
+        clock.advance(util.next_free_reset(clock()) + 1)
+        self.assertFalse(g._is_burnt(g.state, IP_OLD))
+
+        data_dir = _TMP / f"back-{self.id().split('.')[-1]}"
+        now = 1_700_000_000.0
+        con = create_opencode_db(data_dir / "opencode.db")
+        con.execute("INSERT INTO session_message VALUES ('m1', ?, 'idle', ?, ?, 1)",
+                    (SID_A, int((now - 10) * 1000),
+                     '{"error":{"type":"provider.free-limit","retryAfterMs":120000}}'))
+        con.commit()
+        con.close()
+        old_cache = dict(guard._back_cache)
+        try:
+            guard._back_cache.update(at=0.0, value=None)
+            with mock.patch.object(config, "OPENCODE_DIR", data_dir):
+                back = guard.free_limit_back(now)
+            self.assertEqual(back, {"at": int(now + 110), "to": 0})
+            guard._back_cache.update(at=0.0, value=None)
+            with mock.patch.object(config, "OPENCODE_DIR", _TMP / "no-db-here"):
+                fallback = guard.free_limit_back(now)
+                line = guard.used_up_line(now)
+            day = int(now // 86400) * 86400
+            if now >= day + 3600:
+                day += 86400
+            self.assertEqual(fallback, {"at": max(day, int(now)), "to": day + 3600})
+            self.assertIn("couchhop keeps trying.", line)
+        finally:
+            guard._back_cache.clear()
+            guard._back_cache.update(old_cache)
+
+
+class ProbeTests(AttackTools):
+    def setUp(self) -> None:
+        super().setUp()
+        self.saved = (probe.STATE_FILE, probe.PROBE_DIR, probe.LOG_FILE)
+        tag = self.id().split(".")[-1]
+        probe.STATE_FILE = _TMP / f"probe-state-{tag}.json"
+        probe.PROBE_DIR = _TMP / f"probe-dir-{tag}"
+        probe.LOG_FILE = _TMP / f"probe-log-{tag}.log"
+        for path in (probe.STATE_FILE, probe.LOG_FILE):
+            path.unlink(missing_ok=True)
+
+    def tearDown(self) -> None:
+        probe.STATE_FILE, probe.PROBE_DIR, probe.LOG_FILE = self.saved
+        super().tearDown()
+
+    def test_answer_and_last_seq(self) -> None:
+        data_dir = _TMP / f"probe-db-{self.id().split('.')[-1]}"
+        con = create_opencode_db(data_dir / "opencode.db")
+        con.execute("INSERT INTO session_message VALUES ('m1', ?, 'assistant', 10000, ?, 1)",
+                    (SID_A, '{"error":{"type":"provider.free-limit","retryAfterMs":60000}}'))
+        con.execute("INSERT INTO session_message VALUES ('m2', ?, 'assistant', 20000, ?, 2)",
+                    (SID_A, '{"content":[{"type":"text","text":"ok"}]}'))
+        con.execute("INSERT INTO session_message VALUES ('m3', ?, 'assistant', 25000, ?, 3)",
+                    (SID_A, '{"error":{"type":"other.error","message":"nope"}}'))
+        con.commit()
+        con.close()
+        with mock.patch.object(config, "OPENCODE_DIR", data_dir):
+            self.assertEqual(probe._last_seq(SID_A), 3)
+            spent = probe._answer(SID_A, 0, -1)
+            self.assertIsNotNone(spent)
+            self.assertEqual(spent[0], probe.SPENT)
+            self.assertAlmostEqual(spent[1], 70.0)
+            self.assertEqual(probe._answer(SID_A, 20000, 1)[0], probe.WORKS)
+            other = probe._answer(SID_A, 25000, 2)
+            self.assertEqual(other[0], probe.UNKNOWN)
+            self.assertEqual(other[2], "other.error")
+            self.assertIsNone(probe._answer(SID_A, 99999, -1))
+
+    def test_check_ip_reuses_chat_and_parses_new_chat_id(self) -> None:
+        self.patch_stack(mock.patch("couchhop.probe.time.sleep", return_value=None))
+        cli = mock.patch("couchhop.resume.find_opencode_cli", return_value="opencode.exe")
+        popen = mock.patch("couchhop.probe.subprocess.Popen", side_effect=FakeProc)
+        cli.start()
+        popen.start()
+        self.addCleanup(cli.stop)
+        self.addCleanup(popen.stop)
+
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        util.write_json(probe.STATE_FILE, {"sid": SID_A, "model": "opencode/m", "day": today, "count": 3})
+        with mock.patch("couchhop.probe._answer", return_value=(probe.WORKS, 0.0, "")):
+            verdict, note = probe.check_ip("opencode/m", ip=IP_NEW, wait=5, port=4567)
+        self.assertEqual(verdict, probe.WORKS)
+        self.assertEqual(note, "it answered")
+        state = util.read_json(probe.STATE_FILE, {})
+        self.assertEqual(state["count"], 4)
+        self.assertNotIn("last_spent", state)
+        proc = probe.subprocess.Popen.call_args
+        cmd = proc.args[0]
+        self.assertEqual(cmd[:4], ["opencode.exe", "run", "--format", "json"])
+        self.assertIn("--session", cmd)
+        self.assertIn(SID_A, cmd)
+        self.assertEqual(cmd[-1], config.PROBE_MESSAGE)
+        env = proc.kwargs["env"]
+        self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:4567")
+
+        # New chat: the id is parsed from the CLI's JSON output.
+        probe.STATE_FILE.unlink(missing_ok=True)
+
+        def make_proc(*args, **kwargs):
+            probe.LOG_FILE.write_text('{"type":"session","sessionID":"ses_newchat123"}\n', encoding="utf-8")
+            return FakeProc(*args, **kwargs)
+
+        def answer(sid, since_ms, after_seq=-1):
+            if sid == "ses_newchat123":
+                return probe.WORKS, 0.0, ""
+            return None
+
+        with mock.patch("couchhop.probe.subprocess.Popen", side_effect=make_proc), \
+                mock.patch("couchhop.probe._answer", side_effect=answer):
+            verdict, note = probe.check_ip("opencode/m", ip=IP_NEW, wait=5, port=4567)
+        self.assertEqual(verdict, probe.WORKS)
+        state = util.read_json(probe.STATE_FILE, {})
+        self.assertEqual(state["sid"], "ses_newchat123")
+        self.assertEqual(state["count"], 1)
+        self.assertIn("ses_newchat123", probe.test_chats())
+
+    def test_spent_and_same_back_time_from_test_chat_itself(self) -> None:
+        self.patch_stack(
+            mock.patch("couchhop.probe.time.sleep", return_value=None),
+            mock.patch("couchhop.resume.find_opencode_cli", return_value="opencode.exe"),
+            mock.patch("couchhop.probe.subprocess.Popen", side_effect=FakeProc),
+        )
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        util.write_json(probe.STATE_FILE, {
+            "sid": SID_A, "model": "opencode/m", "day": today, "count": 1,
+            "last_spent": {"ip": "ip1", "back_at": 1000.0},
+        })
+        with mock.patch("couchhop.probe._answer", return_value=(probe.SPENT, 1000.0, "")):
+            verdict, note = probe.check_ip("opencode/m", ip="ip2", wait=5, port=4567)
+        self.assertEqual(verdict, probe.UNKNOWN)
+        self.assertIn("test chat itself is limited", note)
+        state = util.read_json(probe.STATE_FILE, {})
+        self.assertTrue(state["drop"])
+        self.assertNotIn("last_spent", state)
+        self.assertEqual(probe.last_back_at(), 0.0)
+
+        # A different IP with a different back time is a genuine spent address.
+        util.write_json(probe.STATE_FILE, {
+            "sid": SID_A, "model": "opencode/m", "day": today, "count": 2,
+            "last_spent": {"ip": "ip1", "back_at": 1000.0},
+        })
+        with mock.patch("couchhop.probe._answer", return_value=(probe.SPENT, 5000.0, "")):
+            verdict, note = probe.check_ip("opencode/m", ip="ip2", wait=5, port=4567)
+        self.assertEqual(verdict, probe.SPENT)
+        self.assertIn("used up", note)
+        self.assertEqual(probe.last_back_at(), 5000.0)
+        state = util.read_json(probe.STATE_FILE, {})
+        self.assertEqual(state["last_spent"], {"ip": "ip2", "back_at": 5000.0})
+        self.assertFalse(state.get("drop", False))
+
+    def test_unknown_when_nothing_arrives(self) -> None:
+        self.patch_stack(
+            mock.patch("couchhop.probe.time.sleep", return_value=None),
+            mock.patch("couchhop.resume.find_opencode_cli", return_value="opencode.exe"),
+            mock.patch("couchhop.probe.subprocess.Popen", side_effect=FakeProc),
+        )
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        util.write_json(probe.STATE_FILE, {"sid": SID_A, "model": "opencode/m", "day": today, "count": 4})
+        with mock.patch("couchhop.probe._answer", return_value=None):
+            verdict, note = probe.check_ip("opencode/m", ip=IP_NEW, wait=0, port=4567)
+        self.assertEqual(verdict, probe.UNKNOWN)
+        self.assertEqual(note, "no answer in time")
+        self.assertEqual(util.read_json(probe.STATE_FILE, {})["count"], 5)
+
+    def test_missing_model_or_cli_is_unknown(self) -> None:
+        self.assertEqual(probe.check_ip("", ip=IP_NEW, wait=0)[0], probe.UNKNOWN)
+        with mock.patch("couchhop.resume.find_opencode_cli", return_value=None):
+            verdict, note = probe.check_ip("opencode/m", ip=IP_NEW, wait=0)
+        self.assertEqual(verdict, probe.UNKNOWN)
+        self.assertIn("CLI not found", note)
 
 
 class ResumeDbTests(AttackTools):
@@ -284,35 +674,151 @@ class ResumeDbTests(AttackTools):
         con.close()
         self.assertEqual(left, ["theme"])
 
-    def test_session_queries_and_continue_arrived(self) -> None:
-        data_dir = _TMP / "data"
-        data_dir.mkdir(exist_ok=True)
-        db = data_dir / "opencode.db"
-        db.unlink(missing_ok=True)
-        con = sqlite3.connect(str(db))
-        con.executescript(
-            """
-            CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT,
-                time_updated INTEGER, time_archived INTEGER);
-            CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER);
-            """
-        )
-        con.execute("INSERT INTO session_v2 VALUES (?, ?, ?, ?, NULL)", (SID_A, str(_TMP), "old", 100))
-        con.execute("INSERT INTO session_v2 VALUES (?, ?, ?, ?, NULL)", (SID_B, str(_TMP), "new", 200))
-        con.execute("INSERT INTO session_message VALUES ('m1', ?, 'user', 1000)", (SID_A,))
+    def test_session_queries_models_archived_stuck_and_continue(self) -> None:
+        data_dir = _TMP / f"data-{self.id().split('.')[-1]}"
+        con = create_opencode_db(data_dir / "opencode.db")
+        con.execute("INSERT INTO session_v2 VALUES (?, ?, ?, ?, NULL, ?)",
+                    (SID_A, str(_TMP), "new", 200,
+                     json.dumps({"id": "deepseek-v4.1-flash-free", "providerID": "opencode", "variant": "max"})))
+        con.execute("INSERT INTO session_v2 VALUES (?, ?, ?, ?, NULL, NULL)",
+                    (SID_B, str(_TMP), "old", 100))
+        con.execute("INSERT INTO session_v2 VALUES (?, ?, ?, ?, 999, ?)",
+                    (SID_PROBE, str(_TMP), "hidden", 300, '{"id":"m","providerID":"opencode","variant":"default"}'))
+        now_ms = int(time.time() * 1000)
+        con.execute("INSERT INTO session_message VALUES ('m1', ?, 'idle', ?, ?, 5)",
+                    (SID_A, now_ms - 5000, '{"error":{"type":"provider.free-limit"}}'))
+        con.execute("INSERT INTO session_message VALUES ('m2', ?, 'assistant', ?, ?, 4)",
+                    (SID_B, now_ms - 6000,
+                     '{"model":{"providerID":"opencode","id":"fallback-model","variant":"default"}}'))
+        con.execute("INSERT INTO session_message VALUES ('m3', ?, 'idle', ?, ?, 5)",
+                    (SID_PROBE, now_ms - 5000, '{"error":{"type":"provider.free-limit"}}'))
+        con.execute("INSERT INTO session_message VALUES ('m4', ?, 'user', 2000, '{}', 6)", (SID_B,))
         con.commit()
         con.close()
-        self.saved_dir = config.OPENCODE_DIR
-        config.OPENCODE_DIR = data_dir
-        try:
-            self.assertEqual(resume.opencode_db_path(), db)
+        with mock.patch.object(config, "OPENCODE_DIR", data_dir):
+            self.assertEqual(resume.opencode_db_path(), data_dir / "opencode.db")
             self.assertEqual(resume.session_directory(SID_A), str(_TMP))
-            self.assertEqual(resume.latest_session(), SID_B)
-            self.assertIs(resume.continue_arrived(SID_A, 900), True)
-            self.assertIs(resume.continue_arrived(SID_A, 1100), False)
+            info = resume.latest_session_info()
+            self.assertEqual(info, (SID_A, str(_TMP), "new"))
+            self.assertEqual(resume.latest_session(), SID_A)
+            self.assertEqual(resume.session_model(SID_A), "opencode/deepseek-v4.1-flash-free#max")
+            self.assertEqual(resume.session_model(SID_B), "opencode/fallback-model")
+            self.assertEqual(resume.session_model(SID_PROBE), "opencode/m")
+            self.assertEqual(resume.archived_chats([SID_A, SID_PROBE]), {SID_PROBE})
+            self.assertEqual(resume.stuck_sessions(now=time.time()), [SID_A])
+            self.assertIs(resume.continue_arrived(SID_B, 1500), True)
+            self.assertIs(resume.continue_arrived(SID_B, 2500), False)
             self.assertIsNone(resume.continue_arrived("ses_missing", 0))
-        finally:
-            config.OPENCODE_DIR = self.saved_dir
+
+    def test_model_json_formats(self) -> None:
+        self.assertEqual(resume._model_from_json("opencode/m"), "opencode/m")
+        self.assertEqual(resume._model_from_json({"providerID": "p", "id": "m"}), "p/m")
+        self.assertEqual(resume._model_from_json({"providerID": "p", "id": "m", "variant": "default"}), "p/m")
+        self.assertEqual(resume._model_from_json({"providerID": "p", "id": "m", "variant": "low"}), "p/m#low")
+        self.assertEqual(resume._model_from_json(""), "")
+
+    def test_stale_continue_processes_are_killed(self) -> None:
+        now = time.time()
+        same = mock.Mock()
+        same.info = {"name": "opencode.exe", "cmdline": ["opencode.exe", "run", "--session", SID_A, "continue"],
+                     "create_time": now}
+        other = mock.Mock()
+        other.info = {"name": "opencode.exe", "cmdline": ["opencode.exe", "run", "--session", SID_B, "continue"],
+                      "create_time": now}
+        old = mock.Mock()
+        old.info = {"name": "opencode.exe", "cmdline": ["opencode.exe", "run", "--session", SID_B, "continue"],
+                    "create_time": now - resume.CONTINUE_MAX_AGE - 10}
+        unrelated = mock.Mock()
+        unrelated.info = {"name": "opencode.exe", "cmdline": ["opencode.exe", "run", "--session", SID_A, "hi"],
+                          "create_time": now - resume.CONTINUE_MAX_AGE - 10}
+        with mock.patch("psutil.process_iter", return_value=[same, other, old, unrelated]):
+            resume._stop_stale("C:/x/opencode.exe", SID_A)
+        same.kill.assert_called_once()
+        other.kill.assert_not_called()
+        old.kill.assert_called_once()
+        unrelated.kill.assert_not_called()
+        self.assertTrue(resume._is_continue_cmd(["opencode.exe", "run", "--session", "x", "continue"]))
+        self.assertTrue(resume._is_continue_cmd(["opencode.exe", "run", "openhop: the previous chat is here"]))
+        self.assertFalse(resume._is_continue_cmd(["opencode.exe", "run", "--session", "x", "hello"]))
+
+    def test_launch_and_resume_send_continue_through_proxy(self) -> None:
+        cli = "C:/fake/opencode.exe"
+        self.patch_stack(
+            mock.patch("couchhop.resume._stop_stale", return_value=None),
+            mock.patch("couchhop.resume.subprocess.Popen", side_effect=FakeProc),
+            mock.patch("couchhop.resume.find_opencode_cli", return_value=cli),
+            mock.patch("couchhop.resume.clear_client_locks", return_value=0),
+        )
+        launched = resume._launch_one(SID_A, 4567, cli)
+        self.assertIsNotNone(launched)
+        proc, since_ms, log_path = launched
+        self.assertIsInstance(proc, FakeProc)
+        self.assertTrue(log_path.is_file())
+        self.assertGreater(since_ms, 0)
+        args = resume.subprocess.Popen.call_args
+        self.assertEqual(args.args[0], [cli, "run", "--session", SID_A, "continue"])
+        env = args.kwargs["env"]
+        self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:4567")
+        self.assertEqual(env["NO_PROXY"], "127.0.0.1,localhost,::1")
+        if config.IS_WINDOWS:
+            self.assertEqual(args.kwargs["creationflags"], config.CREATE_NO_WINDOW | 0x00000008)
+
+        class NoThread:
+            def __init__(self, *args, **kwargs) -> None:
+                self.args = args
+                self.kwargs = kwargs
+
+            def start(self) -> None:
+                pass
+
+        with mock.patch("couchhop.resume.threading.Thread", NoThread):
+            sent = resume.resume_sessions([SID_A, SID_A], port=4567)
+        self.assertEqual(sent, 1)
+
+
+class WarpTests(AttackTools):
+    def test_leak_state_roundtrip_and_expiry(self) -> None:
+        warp.record_warp_path({"ip": "1.2.3.4", "warp": "off"})
+        self.assertTrue(warp.warp_path_leaking(120))
+        data = util.read_json(config.WARP_LEAK_FILE, {})
+        self.assertTrue(data["leak"])
+        warp.record_warp_path({"ip": "1.2.3.4", "warp": "on"})
+        self.assertFalse(warp.warp_path_leaking(120))
+        util.write_json(config.WARP_LEAK_FILE, {"checked": time.time() - 1000, "warp": "off", "leak": True})
+        self.assertFalse(warp.warp_path_leaking(120))
+        self.assertEqual(warp._parse_trace("ip=2a09::1\nwarp=plus\ncolo=FRA\n"),
+                         {"ip": "2a09::1", "warp": "plus", "colo": "FRA"})
+
+    def test_get_warp_local_v6_from_netsh(self) -> None:
+        res = mock.Mock(returncode=0, stdout="  2a09:bac1:55e0:8::1  Preferred\n")
+        with mock.patch("couchhop.util.run_hidden", return_value=res) as run:
+            self.assertEqual(warp.get_warp_local_v6(), "2a09:bac1:55e0:8::1")
+        self.assertIn("CloudflareWARP", run.call_args.args[0])
+
+    def test_hop_once_rotates_and_bumps_epoch(self) -> None:
+        ip = "2a09:bac5:4e66:341::53:89"
+        with mock.patch("couchhop.warp.run_warp", return_value=(0, "")) as run_warp, \
+                mock.patch("couchhop.warp.status", return_value=(True, "Connected")), \
+                mock.patch("couchhop.warp.egress_ip", return_value=ip), \
+                mock.patch("couchhop.warp.time.sleep", return_value=None), \
+                mock.patch("couchhop.warp.util.bump_epoch") as bump:
+            self.assertEqual(warp.hop_once(), ip)
+        bump.assert_called_once()
+        commands = [call.args[0] for call in run_warp.call_args_list]
+        self.assertIn(["tunnel", "rotate-keys"], commands)
+        self.assertIn(["tunnel", "endpoint", "reset"], commands)
+        self.assertIn(["disconnect"], commands)
+        self.assertIn(["connect"], commands)
+
+    def test_registration_repair_retries(self) -> None:
+        with mock.patch("couchhop.warp.run_warp", side_effect=[(1, ""), (1, ""), (0, "")]) as run_warp, \
+                mock.patch("couchhop.warp.time.sleep", return_value=None):
+            self.assertTrue(warp._wait_for_registration(3))
+        self.assertEqual(run_warp.call_count, 3)
+        with mock.patch("couchhop.warp.run_warp", return_value=(1, "")) as run_warp, \
+                mock.patch("couchhop.warp.time.sleep", return_value=None):
+            self.assertFalse(warp._wait_for_registration(3))
+        self.assertEqual(run_warp.call_count, 3)
 
 
 # --- proxy tests -------------------------------------------------------------------
@@ -488,7 +994,6 @@ class ProxyTests(unittest.TestCase):
             config.WARP_PROXY_PORT = self.socks.server_address[1]
             socket.setdefaulttimeout(saved_timeout)
 
-        # and the client sees a clean 503 instead of a direct connection
         config.WARP_PROXY_PORT = dead_port
         try:
             client = socket.create_connection(("127.0.0.1", self.port), timeout=3.0)

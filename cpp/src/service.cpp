@@ -245,28 +245,53 @@ std::pair<std::string, std::string> ManualHop(int attempts) {
         oldIp = warp::EgressIp(8.0);
     } catch (...) {
     }
-    std::string oldPrefix = warp::NormalizePrefix(oldIp);
-    if (!IsRunning()) warp::EnsureConnected();
-    WritePause(300.0, "manual");
-    for (int i = 0; i < attempts; i++) {
-        std::string candidate;
+    if (oldIp.empty()) {
         try {
-            candidate = warp::Hop(oldPrefix);
-        } catch (const std::exception& exc) {
-            Log(std::string("hop: error: ") + exc.what());
+            oldIp = warp::GetWarpLocalV6();
         } catch (...) {
-            Log("hop: error");
-        }
-        if (!candidate.empty() && (oldPrefix.empty() || warp::NormalizePrefix(candidate) != oldPrefix)) {
-            BumpEpoch();
-            resume::ClearClientLocks();
-            Log("hop: manual rotation " + (oldIp.empty() ? std::string("?") : oldIp) + " -> " + candidate);
-            ClearPause();
-            return {oldIp, candidate};
         }
     }
-    Log("hop: manual rotation failed (no fresh address)");
+    std::string oldPrefix = warp::NormalizePrefix(oldIp);
+    if (!IsRunning()) {
+        // No service owns the keeper loop, so make sure WARP is actually up before rotating.
+        warp::EnsureConnected();
+    }
+    GuardState gs = LoadGuardState();
+    double now = NowSeconds();
+    std::set<std::string> burnt;
+    for (const auto& kv : gs.burntUntil) {
+        if (kv.second > now) burnt.insert(kv.first);
+    }
+    int tries = std::max(1, attempts);
+    WritePause(300.0, "manual");
+    for (int i = 0; i < tries; i++) {
+        std::string candidate;
+        try {
+            candidate = warp::HopOnce();
+        } catch (const std::exception& exc) {
+            Log(std::string("hop: error: ") + exc.what());
+            candidate.clear();
+        } catch (...) {
+            Log("hop: error");
+            candidate.clear();
+        }
+        std::string prefix = warp::NormalizePrefix(candidate);
+        if (candidate.empty() || prefix.empty()) continue;
+        if (!oldPrefix.empty() && prefix == oldPrefix) {
+            Log("hop: got the same /64 again (" + candidate + ") \xE2\x80\x94 trying again");
+            continue;
+        }
+        if (burnt.count(prefix)) {
+            Log("hop: " + prefix + " was already used up today \xE2\x80\x94 trying again");
+            continue;
+        }
+        resume::ClearClientLocks();
+        ClearPause();
+        Log("hop: manual rotation " + (oldIp.empty() ? std::string("?") : oldIp) + " -> " + candidate);
+        return {oldIp, candidate};
+    }
     ClearPause();
+    Log("hop: manual rotation failed (no fresh address)");
     return {oldIp, ""};
 }
 
@@ -318,13 +343,22 @@ Snapshot TakeSnapshot() {
 
     GuardState gs = LoadGuardState();
     s.hops = gs.hops;
-    s.dayHops = gs.day_hops;
+    s.dayHops = gs.dayHops;
     s.pending = gs.pending.size();
     s.current = gs.current;
-    if (gs.last_hop > 0.0) {
+    if (gs.lastHop > 0.0) {
         s.hasLastHop = true;
-        s.lastHopAge = std::max(0.0, now - gs.last_hop);
+        s.lastHopAge = std::max(0.0, now - gs.lastHop);
     }
+    s.failedHops = gs.failedHops;
+    s.hopsMax = gs.hopsMax > 0 ? gs.hopsMax : kGuardFailedHopsMax;
+    s.backoffUntil = gs.backoffUntil;
+    s.backoffRemaining = gs.backoffUntil > 0.0 ? std::max(0.0, gs.backoffUntil - now) : 0.0;
+    s.guardPaused = s.backoffRemaining > 0.0;
+    s.waitBackUntil = gs.waitBackUntil;
+    s.waitBackRemaining = gs.waitBackUntil > 0.0 ? std::max(0.0, gs.waitBackUntil - now) : 0.0;
+    s.waitingForBack = s.waitBackRemaining > 0.0;
+    s.probeSpent = gs.hasProbeSpent && gs.probeSpent > 0.0;
 
     s.wiredTo = WiredTo();
     s.opencodeCli = WideToUtf8(resume::FindOpencodeCli());
@@ -341,6 +375,13 @@ std::pair<Color, std::string> ProtectionState(const Snapshot& snap) {
     if (!snap.proxyUp) return {Color::Red, "proxy is not listening"};
     if (!snap.warpConnected) return {Color::Amber, "reconnecting WARP"};
     if (snap.warpFlag == "on" || snap.warpFlag == "plus") {
+        if (snap.backoffRemaining > 0.0) {
+            int minutes = std::max(1, (int)(snap.backoffRemaining / 60.0) + 1);
+            return {Color::Amber, "paused " + std::to_string(minutes) + "m - addresses used up"};
+        }
+        if (snap.waitingForBack || snap.waitBackRemaining > 0.0) {
+            return {Color::Amber, "waiting for free messages"};
+        }
         if (snap.pending > 0) return {Color::Amber, "limit seen - hopping"};
         return {Color::Green, "protected"};
     }

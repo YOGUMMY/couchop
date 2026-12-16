@@ -33,6 +33,15 @@ struct Snapshot {
     std::string current;
     bool hasLastHop = false;
     double lastHopAge = 0.0;
+    int failedHops = 0;
+    int hopsMax = 15;
+    double backoffUntil = 0.0;
+    double backoffRemaining = 0.0;
+    bool guardPaused = false;
+    double waitBackUntil = 0.0;
+    double waitBackRemaining = 0.0;
+    bool waitingForBack = false;
+    bool probeSpent = false;
     std::string wiredTo;
     std::string expectedProxy;
     std::string opencodeCli;
@@ -49,7 +58,7 @@ std::pair<bool, std::string> Wire(int port);
 std::pair<bool, std::string> Unwire();
 std::pair<bool, std::string> Autostart(bool enable);
 std::string AutostartStatus();
-std::pair<std::string, std::string> ManualHop(int attempts = 5);
+std::pair<std::string, std::string> ManualHop(int attempts = 8);
 Snapshot TakeSnapshot();
 std::pair<Color, std::string> ProtectionState(const Snapshot& snap);
 

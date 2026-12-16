@@ -24,6 +24,7 @@ def _log(message: str) -> None:
 
 def run(port: int) -> int:
     """Run proxy, keeper and guard until stopped (Ctrl+C, `couchhop stop`, or the UI's Quit)."""
+    config.PROXY_PORT = port
     util.ensure_dirs()
     for leftover in (config.QUIT_FILE, config.PAUSE_FILE):
         try:
@@ -249,7 +250,7 @@ def autostart_status() -> str:
 
 # --- manual hop --------------------------------------------------------------------
 
-def manual_hop(attempts: int = 5) -> tuple[str, str]:
+def manual_hop(attempts: int = 8) -> tuple[str, str]:
     """Rotate WARP right now, no wall needed. Returns (old_ip, new_ip); new_ip is '' on failure."""
     if util.is_paused():
         _log("hop: another rotation is already in progress")
@@ -259,22 +260,38 @@ def manual_hop(attempts: int = 5) -> tuple[str, str]:
         old = warp.egress_ip(timeout=8.0) or ""
     except Exception:
         pass
+    if not old:
+        old = warp.get_warp_local_v6() or ""
     old_prefix = warp.normalize_prefix(old)
     if not util.is_running():
         # No service owns the keeper loop, so make sure WARP is actually up before rotating.
         warp.ensure_connected()
+    state = util.read_json(config.GUARD_STATE_FILE, {})
+    if not isinstance(state, dict):
+        state = {}
+    burnt = {
+        str(k) for k, v in (state.get("burnt_until") or {}).items()
+        if float(v or 0) > time.time()
+    }
     with util.warp_pause(300.0, "manual"):
-        for _ in range(attempts):
+        for _ in range(max(1, attempts)):
             try:
-                candidate = warp.hop(old_prefix)
+                candidate = warp.hop_once()
             except Exception as exc:
                 _log(f"hop: error: {exc}")
                 candidate = ""
-            if candidate and (not old_prefix or warp.normalize_prefix(candidate) != old_prefix):
-                util.bump_epoch()
-                resume.clear_client_locks()
-                _log(f"hop: manual rotation {old or '?'} -> {candidate}")
-                return old, candidate
+            prefix = warp.normalize_prefix(candidate)
+            if not candidate or not prefix:
+                continue
+            if old_prefix and prefix == old_prefix:
+                _log(f"hop: got the same /64 again ({candidate}) — trying again")
+                continue
+            if prefix in burnt:
+                _log(f"hop: {prefix} was already used up today — trying again")
+                continue
+            resume.clear_client_locks()
+            _log(f"hop: manual rotation {old or '?'} -> {candidate}")
+            return old, candidate
     _log("hop: manual rotation failed (no fresh address)")
     return old, ""
 
@@ -296,6 +313,10 @@ def snapshot() -> dict:
     now = time.time()
     last_hop = float(state.get("last_hop") or 0)
     last_ok = float(state.get("last_ok_hop") or 0)
+    backoff_until = float(state.get("backoff_until") or 0)
+    backoff_remaining = max(0.0, backoff_until - now) if backoff_until else 0.0
+    wait_back_until = float(state.get("wait_back_until") or 0)
+    wait_back_remaining = max(0.0, wait_back_until - now) if wait_back_until else 0.0
     return {
         "version": config.VERSION,
         "port": port,
@@ -320,6 +341,17 @@ def snapshot() -> dict:
         "current": str(state.get("current", "")),
         "last_hop": last_hop,
         "last_hop_age": (now - last_hop) if last_hop else None,
+        "last_ok_hop": last_ok,
+        "last_ok_hop_age": (now - last_ok) if last_ok else None,
+        "failed_hops": int(state.get("failed_hops", 0) or 0),
+        "hops_max": int(state.get("hops_max", guard.FAILED_HOPS_MAX) or guard.FAILED_HOPS_MAX),
+        "backoff_until": backoff_until,
+        "backoff_remaining": backoff_remaining,
+        "guard_paused": backoff_remaining > 0,
+        "wait_back_until": wait_back_until,
+        "wait_back_remaining": wait_back_remaining,
+        "waiting_for_back": wait_back_remaining > 0,
+        "probe_spent": float(state.get("probe_spent", 0) or 0) > 0,
         "wired_to": wired_to(),
         "expected_proxy": f"http://127.0.0.1:{port}",
         "opencode_cli": resume.find_opencode_cli() or "",
@@ -339,6 +371,11 @@ def protection_state(snap: dict) -> tuple[str, str]:
     if not snap.get("warp_connected"):
         return "amber", "reconnecting WARP"
     if snap.get("warp_flag") in ("on", "plus"):
+        if snap.get("backoff_remaining", 0) > 0:
+            minutes = max(1, int(float(snap["backoff_remaining"]) // 60) + 1)
+            return "amber", f"paused {minutes}m — addresses used up"
+        if snap.get("waiting_for_back") or snap.get("wait_back_remaining", 0) > 0:
+            return "amber", "waiting for free messages"
         if snap.get("pending"):
             return "amber", "limit seen — hopping"
         return "green", "protected"

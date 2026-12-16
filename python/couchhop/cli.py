@@ -39,7 +39,13 @@ def cmd_status() -> int:
     else:
         print("  exit ip     (WARP not connected)")
     last = util.fmt_age(s["last_hop_age"]) if s["last_hop_age"] is not None else "never"
-    print(f"  guard       hops today {s['day_hops']}, total {s['hops']}, last hop {last}, waiting {s['pending']}")
+    guard_extra = ""
+    if s["backoff_remaining"] > 0:
+        guard_extra = f", paused {max(1, int(s['backoff_remaining'] // 60) + 1)}m"
+    elif s["waiting_for_back"]:
+        guard_extra = f", waiting for free messages {int(s['wait_back_remaining'])}s"
+    print(f"  guard       hops today {s['day_hops']}, total {s['hops']}, last hop {last}, "
+          f"waiting {s['pending']}, failed {s['failed_hops']}/{s['hops_max']}{guard_extra}")
     print(f"  opencode    cli {'found' if s['opencode_cli'] else 'not found'}; "
           f"log {'found' if s['opencode_log_exists'] else 'missing'}; "
           f"service.json -> {s['wired_to'] or 'not wired'}")

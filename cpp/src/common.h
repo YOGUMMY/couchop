@@ -21,7 +21,7 @@
 namespace ch {
 
 struct Config {
-    static constexpr const char* kVersion = "1.3";
+    static constexpr const char* kVersion = "1.4";
     static constexpr int kWarpProxyPort = 40000;
     static int g_proxyPort;
 
@@ -31,6 +31,7 @@ struct Config {
 
     static std::wstring homeDir();
     static std::wstring stateDir();
+    static std::wstring guardDir();
     static std::wstring logDir();
     static std::wstring continueDir();
     static std::wstring logFile();
@@ -39,6 +40,13 @@ struct Config {
     static std::wstring epochFile();
     static std::wstring pauseFile();
     static std::wstring quitFile();
+    static std::wstring warpLeakFile();
+    static std::wstring probeStateFile();
+    static std::wstring probeDir();
+    static std::wstring probeLogFile();
+    static std::wstring resumeResultFile();
+    static std::wstring kickFile();
+    static std::wstring rescueFile();
     static std::wstring opencodeDir();
     static std::wstring opencodeLog();
     static std::wstring opencodeConfigDir();
@@ -100,12 +108,15 @@ void BumpEpoch();
 int64_t ReadEpoch();
 std::string FormatAge(double seconds, bool known);
 std::string TodayKey();
+std::string UtcDayKey();
 std::string UtcNowStamp();
+double NextFreeReset(double nowSec);
 bool FindOnPath(const std::wstring& exeName, std::wstring& outPath);
 int64_t NowMs();
 double NowSeconds();
 int64_t UnixNanos();
 void SleepMs(int ms);
+void SleepSeconds(double seconds);
 
 extern std::atomic<bool> g_consoleMode;
 void ConsoleOut(const std::string& line);

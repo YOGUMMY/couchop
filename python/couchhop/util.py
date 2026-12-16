@@ -19,7 +19,7 @@ _MUTEX_KEEPER: Any = None  # keeps the kernel32 DLL alive
 
 
 def ensure_dirs() -> None:
-    for folder in (config.HOME_DIR, config.STATE_DIR, config.LOG_DIR, config.CONTINUE_DIR):
+    for folder in (config.HOME_DIR, config.STATE_DIR, config.GUARD_DIR, config.LOG_DIR, config.CONTINUE_DIR):
         folder.mkdir(parents=True, exist_ok=True)
 
 
@@ -208,3 +208,9 @@ def fmt_age(seconds: float | None) -> str:
 
 def today_key() -> str:
     return time.strftime("%Y-%m-%d", time.gmtime())
+
+
+def next_free_reset(now: float | None = None) -> float:
+    """When a used-up address is worth trying again: a bit after 01:00 UTC."""
+    now = time.time() if now is None else now
+    return (int(now // 86400) + 1) * 86400 + 3900

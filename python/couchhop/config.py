@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "couchhop"
-VERSION = "1.3"
+VERSION = "1.4"
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 IS_WINDOWS = os.name == "nt"
@@ -41,8 +41,9 @@ ROAMING_APP_DATA = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / 
 # All runtime state lives here; nothing is written into the project folder.
 HOME_DIR = _env_path("COUCHHOP_HOME", LOCAL_APP_DATA / APP_NAME)
 STATE_DIR = HOME_DIR / "state"
+GUARD_DIR = STATE_DIR / "guard"
 LOG_DIR = HOME_DIR / "logs"
-CONTINUE_DIR = HOME_DIR / "continue"
+CONTINUE_DIR = GUARD_DIR / "continue"
 
 LOG_FILE = LOG_DIR / "couchhop.log"
 HEARTBEAT_FILE = STATE_DIR / "heartbeat.json"
@@ -50,6 +51,17 @@ GUARD_STATE_FILE = STATE_DIR / "guard.json"
 EPOCH_FILE = STATE_DIR / "epoch"
 PAUSE_FILE = STATE_DIR / "pause.json"
 QUIT_FILE = STATE_DIR / "quit"
+WARP_LEAK_FILE = STATE_DIR / "warp_leak.json"
+
+# Guard extras (same role as OpenHop's guard folder files).
+PROBE_STATE_FILE = GUARD_DIR / "ip_probe.json"
+PROBE_DIR = GUARD_DIR / "ip-test"
+PROBE_LOG_FILE = GUARD_DIR / "ip_probe.log"
+PROBE_TITLE = "couchhop · IP test"
+PROBE_MESSAGE = "hola (couchhop IP test: reply only with ok)"
+RESUME_RESULT_FILE = GUARD_DIR / "resume_result.json"
+KICK_FILE = GUARD_DIR / "kick"
+RESCUE_FILE = GUARD_DIR / "rescue"
 
 PROXY_PORT = _env_int("COUCHHOP_PORT", 41987)
 WARP_PROXY_HOST = "127.0.0.1"
@@ -92,25 +104,28 @@ def is_pinned_host(host: str) -> bool:
     return host in PINNED_HOSTS or host.endswith(PINNED_SUFFIXES)
 
 
-# Log phrases that mean OpenCode's free usage limit was hit.
+# Log phrases that mean OpenCode's quota wall was hit (lowercased comparison).
+# "provider.free-limit" is deliberately absent: compaction summaries quote past errors and would look like walls.
 WALL_PATTERNS = (
-    "provider.free-limit",
+    "quotaexceeded",
+    "quota exceeded",
+    "quota_exceeded",
     "free usage limit",
     "free usage exceeded",
-    "free-tier usage limit",
-    "usage limit reached",
-    "quota exceeded",
-    "quotaexceeded",
-    "quota_exceeded",
-    "exceeded your current quota",
-    "credits exhausted",
-    "resource_exhausted",
     "rate limit exceeded",
     "rate_limit_exceeded",
     "429 too many requests",
+    "free-tier usage limit",
+    "too many requests",
+    "exceeded your current quota",
+    "usage limit reached",
+    "credits exhausted",
     "status=429",
     "status: 429",
+    "status 429",
     "code=429",
+    "resource_exhausted",
+    "ratelimit",
 )
 
 MUTEX_NAME = "couchhop-run"

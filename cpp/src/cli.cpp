@@ -55,8 +55,15 @@ int CmdStatus() {
         Out("  exit ip     (WARP not connected)");
     }
     std::string last = s.hasLastHop ? FormatAge(s.lastHopAge, true) : "never";
+    std::string guardExtra;
+    if (s.backoffRemaining > 0.0) {
+        guardExtra = ", paused " + std::to_string(std::max(1, (int)(s.backoffRemaining / 60.0) + 1)) + "m";
+    } else if (s.waitingForBack) {
+        guardExtra = ", waiting for free messages " + std::to_string((int)s.waitBackRemaining) + "s";
+    }
     Out("  guard       hops today " + std::to_string(s.dayHops) + ", total " + std::to_string(s.hops) +
-        ", last hop " + last + ", waiting " + std::to_string(s.pending));
+        ", last hop " + last + ", waiting " + std::to_string(s.pending) + ", failed " +
+        std::to_string(s.failedHops) + "/" + std::to_string(s.hopsMax) + guardExtra);
     Out(std::string("  opencode    cli ") + (s.opencodeCli.empty() ? "not found" : "found") + "; log " +
         (s.opencodeLogExists ? "found" : "missing") + "; service.json -> " +
         (s.wiredTo.empty() ? "not wired" : s.wiredTo));

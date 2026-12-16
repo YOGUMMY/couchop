@@ -97,6 +97,11 @@ std::vector<std::string> BuildLines(const UiApp& app) {
     }
     std::string guardLine = "Guard  " + std::to_string(s.dayHops) + " hops today (" + std::to_string(s.hops) +
                             " total)" + dot + "last hop " + AgeText(s) + dot + "waiting " + std::to_string(s.pending);
+    if (s.backoffRemaining > 0.0) {
+        guardLine += dot + "paused " + std::to_string(std::max(1, (int)(s.backoffRemaining / 60.0) + 1)) + "m";
+    } else if (s.waitingForBack) {
+        guardLine += dot + "waiting for free messages " + std::to_string((int)s.waitBackRemaining) + "s";
+    }
     std::string proxyLine = "Proxy  127.0.0.1:" + std::to_string(s.port) + " " + (s.proxyUp ? "up" : "down") + dot +
                             "OpenCode service " + (s.wiredTo == s.expectedProxy ? "wired" : "not wired");
     return {warpLine, exitLine, guardLine, proxyLine};

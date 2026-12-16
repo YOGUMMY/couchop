@@ -1,8 +1,10 @@
-// Cloudflare WARP control through warp-cli: proxy mode, health, trace and rotation.
+// Cloudflare WARP control through warp-cli: proxy mode, health, trace, leak state and rotation.
 #include "warp.h"
 
 #include "json.h"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <thread>
@@ -34,10 +36,16 @@ bool RunWarp(const std::vector<std::string>& args, std::string& out, int timeout
         if (rcOut) *rcOut = 1;
         return false;
     }
+    bool hasAcceptTos = false;
+    for (const auto& a : args) {
+        if (a == "--accept-tos") hasAcceptTos = true;
+    }
     std::vector<std::vector<std::wstring>> variants;
-    std::vector<std::wstring> first = {exe, L"--accept-tos"};
-    for (const auto& a : args) first.push_back(Utf8ToWide(a));
-    variants.push_back(first);
+    if (!hasAcceptTos) {
+        std::vector<std::wstring> first = {exe, L"--accept-tos"};
+        for (const auto& a : args) first.push_back(Utf8ToWide(a));
+        variants.push_back(first);
+    }
     std::vector<std::wstring> second = {exe};
     for (const auto& a : args) second.push_back(Utf8ToWide(a));
     variants.push_back(second);
@@ -183,6 +191,16 @@ bool WaitConnected(double seconds) {
     }
 }
 
+static bool WaitForRegistration(int maxTries) {
+    for (int attempt = 0; attempt < maxTries; attempt++) {
+        std::string out;
+        DWORD code = 1;
+        if (RunWarp({"registration", "new"}, out, 20000, &code) && code == 0) return true;
+        if (attempt + 1 < maxTries) SleepMs(4000);
+    }
+    return false;
+}
+
 bool EnsureConnected(double wait) {
     bool connected = false;
     std::string raw;
@@ -208,15 +226,50 @@ bool EnsureConnected(double wait) {
     Status(connected, raw);
     std::string low = Lower(raw);
     if (low.find("registration missing") != std::string::npos || low.find("not registered") != std::string::npos) {
-        std::string reg;
-        DWORD code = 1;
-        if (RunWarp({"registration", "new"}, reg, 20000, &code) && code == 0) {
+        if (WaitForRegistration(3)) {
             ApplyProxyMode();
             RunWarp({"connect"}, out, 15000);
             return WaitConnected(wait);
         }
     }
     return false;
+}
+
+// --- leak state --------------------------------------------------------------------
+
+void RecordWarpPath(const TraceInfo& info) {
+    Json j = Json::object();
+    j.set("checked", Json::number(NowSeconds()));
+    j.set("warp", Json::string(info.warp));
+    j.set("leak", Json::boolean(info.warp == "off"));
+    WriteFileAtomic(Config::warpLeakFile(), JsonDump(j));
+}
+
+bool WarpPathLeaking(double maxAge) {
+    std::string text;
+    if (!ReadFileBytes(Config::warpLeakFile(), text)) return false;
+    Json j;
+    if (!JsonParse(text, j) || !j.isObject()) return false;
+    const Json* leak = j.find("leak");
+    if (!leak || leak->type != Json::Bool || !leak->b) return false;
+    const Json* checked = j.find("checked");
+    if (!checked || checked->type != Json::Number) return false;
+    double age = NowSeconds() - checked->num;
+    return age <= maxAge;
+}
+
+static bool ParseTraceText(const std::string& out, TraceInfo& info) {
+    info = TraceInfo{};
+    for (const auto& line : SplitLines(out)) {
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = Trim(line.substr(0, eq));
+        std::string value = Trim(line.substr(eq + 1));
+        if (key == "ip") info.ip = value;
+        else if (key == "warp") info.warp = Lower(value);
+        else if (key == "colo") info.colo = value;
+    }
+    return !info.ip.empty();
 }
 
 TraceInfo Trace(double timeout) {
@@ -227,13 +280,14 @@ TraceInfo Trace(double timeout) {
         if (FindOnPath(L"curl.exe", found)) curl = found;
         else return best;
     }
-    std::vector<std::string> urls = {
+    static const char* kTraceUrls[] = {
         "https://opencode.ai/cdn-cgi/trace",
-        "https://www.cloudflare.com/cdn-cgi/trace",
+        "https://cloudflare.com/cdn-cgi/trace",
+        "https://1.1.1.1/cdn-cgi/trace",
     };
     int seconds = (int)timeout;
     if (seconds < 2) seconds = 2;
-    for (const auto& url : urls) {
+    for (const char* url : kTraceUrls) {
         std::vector<std::wstring> argv = {
             curl, L"-x", L"socks5h://127.0.0.1:" + std::to_wstring(Config::kWarpProxyPort),
             L"-s", L"-m", std::to_wstring(seconds), Utf8ToWide(url),
@@ -242,16 +296,10 @@ TraceInfo Trace(double timeout) {
         DWORD code = 1;
         if (!RunHiddenArgs(argv, (int)(timeout * 1000) + 2000, &out, &code)) continue;
         TraceInfo info;
-        for (const auto& line : SplitLines(out)) {
-            size_t eq = line.find('=');
-            if (eq == std::string::npos) continue;
-            std::string key = Trim(line.substr(0, eq));
-            std::string value = Trim(line.substr(eq + 1));
-            if (key == "ip") info.ip = value;
-            else if (key == "warp") info.warp = Lower(value);
-            else if (key == "colo") info.colo = value;
+        if (ParseTraceText(out, info)) {
+            RecordWarpPath(info);
+            return info;
         }
-        if (!info.ip.empty()) return info;
     }
     return best;
 }
@@ -282,36 +330,193 @@ std::string NormalizePrefix(const std::string& address) {
     return Lower(WideToUtf8(buf));
 }
 
-std::string Hop(const std::string& oldPrefix, double timeout) {
-    (void)oldPrefix;
+static bool V4InNet(uint32_t ipHost, uint32_t netHost, int bits) {
+    uint32_t mask = bits == 0 ? 0u : (0xFFFFFFFFu << (32 - bits));
+    return (ipHost & mask) == (netHost & mask);
+}
+
+bool IsCloudflareV6(const std::string& address) {
+    std::string clean = Trim(address);
+    size_t pct = clean.find('%');
+    if (pct != std::string::npos) clean = clean.substr(0, pct);
+    if (clean.empty()) return false;
+    if (clean.find(':') == std::string::npos) {
+        IN_ADDR v4{};
+        if (InetPtonA(AF_INET, clean.c_str(), &v4) != 1) return false;
+        uint32_t ip = ntohl(v4.s_addr);
+        struct Net { const char* base; int bits; };
+        static const Net kCf[] = {
+            {"173.245.48.0", 20}, {"103.21.244.0", 22}, {"103.22.200.0", 22}, {"103.31.4.0", 22},
+            {"141.101.64.0", 18}, {"108.162.192.0", 18}, {"190.93.240.0", 20}, {"188.114.96.0", 20},
+            {"197.234.240.0", 22}, {"198.41.128.0", 17}, {"162.158.0.0", 15}, {"104.16.0.0", 13},
+            {"104.24.0.0", 14}, {"172.64.0.0", 13}, {"131.0.72.0", 22},
+        };
+        for (const auto& n : kCf) {
+            IN_ADDR base{};
+            if (InetPtonA(AF_INET, n.base, &base) != 1) continue;
+            if (V4InNet(ip, ntohl(base.s_addr), n.bits)) return true;
+        }
+        return false;
+    }
+    IN6_ADDR v6{};
+    if (InetPtonA(AF_INET6, clean.c_str(), &v6) != 1) return false;
+    const unsigned char* b = v6.u.Byte;
+    // Reject loopback (::1), link-local (fe80::/10), multicast (ff00::/8), and unique-local (fc00::/7).
+    if ((b[0] == 0xfe && (b[1] & 0xc0) == 0x80) || b[0] == 0xff || (b[0] & 0xfe) == 0xfc) return false;
+    bool loopback = true;
+    for (int i = 0; i < 15; i++) {
+        if (b[i] != 0) loopback = false;
+    }
+    if (loopback && b[15] <= 1) return false;
+    return (b[0] == 0x26 && b[1] == 0x06) || (b[0] == 0x2a && b[1] == 0x09);
+}
+
+static bool ExtractIpv6(const std::string& line, IN6_ADDR& out) {
+    for (const auto& rawToken : Split(line, ' ')) {
+        std::string token = Trim(rawToken);
+        if (token.find(':') == std::string::npos) continue;
+        size_t pct = token.find('%');
+        if (pct != std::string::npos) token = token.substr(0, pct);
+        if (token.find('%') != std::string::npos) continue;
+        IN6_ADDR v6{};
+        if (InetPtonA(AF_INET6, token.c_str(), &v6) == 1) {
+            out = v6;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool Ipv6Usable(const IN6_ADDR& v6) {
+    const unsigned char* b = v6.u.Byte;
+    if (b[0] == 0xff) return false;                          // multicast
+    if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) return false; // link-local
+    bool loopback = true;
+    for (int i = 0; i < 15; i++) {
+        if (b[i] != 0) loopback = false;
+    }
+    if (loopback) return false;
+    return true;
+}
+
+static bool Ipv6Global(const IN6_ADDR& v6) {
+    const unsigned char* b = v6.u.Byte;
+    if (!Ipv6Usable(v6)) return false;
+    if ((b[0] & 0xfe) == 0xfc) return false;  // unique local
+    return true;
+}
+
+static std::string Ipv6String(const IN6_ADDR& v6) {
+    wchar_t buf[INET6_ADDRSTRLEN] = {};
+    if (!InetNtopW(AF_INET6, &v6, buf, INET6_ADDRSTRLEN)) return "";
+    return Lower(WideToUtf8(buf));
+}
+
+std::string GetWarpLocalV6() {
+    std::string out;
+    DWORD code = 1;
+    if (RunHiddenArgs({L"netsh", L"interface", L"ipv6", L"show", L"addresses", L"CloudflareWARP"}, 5000, &out, &code) &&
+        code == 0) {
+        for (const auto& line : SplitLines(out)) {
+            IN6_ADDR v6{};
+            if (!ExtractIpv6(line, v6)) continue;
+            if (!Ipv6Usable(v6)) continue;
+            std::string text = Ipv6String(v6);
+            if (text.empty()) continue;
+            if (IsCloudflareV6(text) || Ipv6Global(v6)) return text;
+        }
+    }
+    out.clear();
+    if (RunHiddenArgs({L"netsh", L"interface", L"ipv6", L"show", L"addresses"}, 5000, &out, &code) && code == 0) {
+        for (const auto& line : SplitLines(out)) {
+            IN6_ADDR v6{};
+            if (!ExtractIpv6(line, v6)) continue;
+            if (!Ipv6Usable(v6)) continue;
+            std::string text = Ipv6String(v6);
+            if (!text.empty() && IsCloudflareV6(text)) return text;
+        }
+    }
+    return "";
+}
+
+// --- rotation ----------------------------------------------------------------------
+
+std::string HopOnce(int maxRegTries) {
     std::string out;
     RunWarp({"tunnel", "rotate-keys"}, out, 15000);
     RunWarp({"tunnel", "endpoint", "reset"}, out, 15000);
     RunWarp({"disconnect"}, out, 15000);
     SleepMs(1000);
     RunWarp({"connect"}, out, 15000);
-    auto started = std::chrono::steady_clock::now();
+
     int leaks = 0;
-    while (std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() < timeout) {
+    for (int i = 0; i < 8; i++) {
         SleepMs(1500);
         bool connected = false;
         std::string raw;
         Status(connected, raw);
         if (!connected) continue;
-        TraceInfo info = Trace(5.0);
-        if (!info.valid()) continue;
-        if (info.warp != "on" && info.warp != "plus") {
+        std::string v6 = EgressIp(5.0);
+        if (!v6.empty()) {
+            BumpEpoch();
+            return v6;
+        }
+        if (WarpPathLeaking(30)) {
             leaks++;
-            if (leaks == 2 || leaks == 4) {
+            if (leaks == 2 || leaks == 5) {
                 RunWarp({"disconnect"}, out, 15000);
                 SleepMs(1000);
                 RunWarp({"connect"}, out, 15000);
             }
             continue;
         }
-        if (!info.ip.empty()) return info.ip;
+        std::string local = GetWarpLocalV6();
+        if (!local.empty() && IsCloudflareV6(local)) {
+            BumpEpoch();
+            return local;
+        }
     }
-    return "";
+
+    bool connected = false;
+    std::string raw;
+    Status(connected, raw);
+    std::string rawLow = Lower(raw);
+    if (!connected && (rawLow.find("registration missing") != std::string::npos ||
+                       rawLow.find("not registered") != std::string::npos)) {
+        if (!WaitForRegistration(maxRegTries)) return "";
+    }
+
+    ApplyProxyMode();
+    RunWarp({"connect"}, out, 15000);
+
+    auto started = std::chrono::steady_clock::now();
+    while (true) {
+        SleepMs(2000);
+        connected = false;
+        raw.clear();
+        Status(connected, raw);
+        if (connected) {
+            std::string v6 = EgressIp(5.0);
+            if (!v6.empty()) {
+                BumpEpoch();
+                return v6;
+            }
+            std::string local = GetWarpLocalV6();
+            if (!local.empty() && IsCloudflareV6(local)) {
+                BumpEpoch();
+                return local;
+            }
+        }
+        double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        bool stillConnecting = Lower(raw).find("connecting") != std::string::npos;
+        if (waited >= 45.0 || (waited >= 16.0 && !stillConnecting)) return "";
+    }
+}
+
+std::string Hop(const std::string& oldPrefix, double timeout) {
+    (void)oldPrefix;
+    (void)timeout;
+    return HopOnce();
 }
 
 bool RepairLeak() {

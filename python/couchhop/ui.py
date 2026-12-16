@@ -149,6 +149,10 @@ class App:
         guard_line = (f"Guard  {snap.get('day_hops', 0)} hops today ({snap.get('hops', 0)} total)"
                       f"  ·  last hop {util.fmt_age(age) if age is not None else 'never'}"
                       f"  ·  waiting {snap.get('pending', 0)}")
+        if snap.get("backoff_remaining", 0) > 0:
+            guard_line += f"  ·  paused {max(1, int(snap['backoff_remaining'] // 60) + 1)}m"
+        elif snap.get("waiting_for_back"):
+            guard_line += f"  ·  waiting for free messages {int(snap.get('wait_back_remaining', 0))}s"
         wired = snap.get("wired_to") == snap.get("expected_proxy")
         proxy_line = (f"Proxy  127.0.0.1:{port} {'up' if snap.get('proxy_up') else 'down'}"
                       f"  ·  OpenCode service {'wired' if wired else 'not wired'}")
