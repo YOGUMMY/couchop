@@ -434,7 +434,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 int RunUi() {
     SetProcessDPIAware();
-    SetCurrentProcessExplicitAppUserModelID(L"YOGUMMY.couchhop");
+    SetCurrentProcessExplicitAppUserModelID(L"couchhop");
     HINSTANCE inst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);

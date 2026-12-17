@@ -4,7 +4,7 @@ A small, quiet IP hopper for OpenCode's free limit.
 
 ## Open the app
 
-Double-click **`couchhop.exe`** in this folder (`C:\CouchHop\couchhop.exe`). That opens the control window; it starts the background service automatically. Use its **Quit** button to stop the service and close the window.
+Double-click **`couchhop.exe`** in this folder. That opens the control window; it starts the background service automatically. Use its **Quit** button to stop the service and close the window.
 
 For the command line, use `couchhop-cli.exe` in the same folder:
 
@@ -24,7 +24,7 @@ couchhop-cli.exe stop
 ## Folder layout
 
 ```
-C:\CouchHop\
+couchhop\
   couchhop.exe            app - double-click to open (native C++ build, feather icon)
   couchhop-cli.exe        command-line companion (native C++ build)
   assets\                 app icon: couchhop.ico, couchhop.png, couchhop-*.png, make_icon.py (feather generator)
@@ -88,7 +88,7 @@ Lives in `%LOCALAPPDATA%\couchhop` (override with `COUCHHOP_HOME`):
 
 ### Run from Python source
 
-From `C:\CouchHop\python`:
+From the `python` folder inside the couchhop folder:
 
 ```
 couchhop.cmd status
@@ -142,7 +142,7 @@ Tunables live in `python/couchhop/` (`guard.py`: `COOLDOWN_SECONDS`, `REWALL_SEC
 
 ## Build
 
-Native C++ exes (needs a C++20 MinGW-target toolchain; `cpp\build.cmd` uses `zig c++` from `PATH` or `%TEMP%\opencode\zigpkg2\ziglang\zig.exe`, or set `ZIG` to your `zig.exe`; the icon is compiled with `zig rc` from `cpp\app.rc` and embedded as resource 1):
+Native C++ exes (needs a C++20 MinGW-target toolchain; `cpp\build.cmd` uses `zig c++` from `PATH` or `ZIG` if set; the icon is compiled with `zig rc` from `cpp\app.rc` and embedded as resource 1):
 
 ```
 cpp\build.cmd
@@ -161,7 +161,7 @@ Outputs `python\dist\couchhop.exe` (windowed) and `python\dist\couchhop-cli.exe`
 ## Tests
 
 ```
-cd C:\CouchHop\python
+cd python
 python -m unittest discover -s tests -v
 ```
 

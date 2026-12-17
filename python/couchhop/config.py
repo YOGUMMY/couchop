@@ -74,9 +74,12 @@ OPENCODE_DIR = _env_path("COUCHHOP_OPENCODE_DIR", Path.home() / ".local" / "shar
 OPENCODE_LOG = _env_path("COUCHHOP_OPENCODE_LOG", OPENCODE_DIR / "log" / "opencode.log")
 OPENCODE_CONFIG_DIR = _env_path("COUCHHOP_OPENCODE_CONFIG", Path.home() / ".config" / "opencode")
 
+_PROGRAM_FILES = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+_PROGRAM_FILES_X86 = Path(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)")
+
 WARP_CLI_CANDIDATES = (
-    Path(r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe"),
-    Path(r"C:\Program Files (x86)\Cloudflare\Cloudflare WARP\warp-cli.exe"),
+    _PROGRAM_FILES / "Cloudflare" / "Cloudflare WARP" / "warp-cli.exe",
+    _PROGRAM_FILES_X86 / "Cloudflare" / "Cloudflare WARP" / "warp-cli.exe",
     LOCAL_APP_DATA / "Cloudflare" / "Cloudflare WARP" / "warp-cli.exe",
 )
 OPENCODE_CLI_CANDIDATES = (
