@@ -8,9 +8,9 @@ import socket
 import sys
 import urllib.request
 
-from . import __version__
+from . import __version__, startup
 from .app import CouchHopApp
-from .desktop import app_icon, backend_monitor, run_desktop_window
+from .desktop import DesktopController, app_icon, backend_monitor, run_desktop_window
 from .paths import Paths
 from .server import WebServer
 
@@ -65,6 +65,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="run without the desktop window (local API/proxy only)",
     )
+    p.add_argument(
+        "--background",
+        action="store_true",
+        help="start minimized to the notification area (used at Windows login)",
+    )
     p.add_argument("--home", default=None, help="override the user home used for discovery (testing)")
     p.add_argument("--version", action="store_true", help="print version and exit")
     return p
@@ -88,9 +93,9 @@ def main(argv: list[str] | None = None) -> int:
         health = _existing_couchhop(requested_ui)
         if health:
             url = f"http://{host}:{requested_ui}/"
-            _say(f"CouchHop is already running at {url}")
-            if args.headless:
+            if args.headless or args.background:
                 return 0
+            _say(f"CouchHop is already running at {url}")
             try:
                 run_desktop_window(
                     url,
@@ -116,6 +121,14 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     app = CouchHopApp(paths=paths, ui_port=requested_ui, proxy_port=requested_proxy)
+    controller: DesktopController | None = None
+    if not args.headless:
+        controller = DesktopController(app, icon=app_icon())
+        app.set_desktop(controller)
+        try:
+            controller.start_tray()
+        except Exception:
+            pass
     server = WebServer(app, host=host, port=requested_ui)
     try:
         app.start()
@@ -130,7 +143,33 @@ def main(argv: list[str] | None = None) -> int:
             app.stop()
         except Exception:
             pass
+        if controller is not None:
+            try:
+                controller.stop_tray()
+            except Exception:
+                pass
         return 1
+
+    if not args.headless and args.home is None:
+        try:
+            ok, msg = startup.sync(
+                bool(app.settings.get("start_on_login", True)),
+                registry=app.startup_registry,
+            )
+            if not ok:
+                app.events.emit("warn", "app", f"Startup launch could not be updated. {msg}".strip())
+        except Exception:
+            app.events.emit("warn", "app", f"Startup launch could not be updated. {startup.UPDATE_FAILED}")
+
+    hidden = bool(
+        args.background
+        and not args.headless
+        and controller is not None
+        and bool(app.settings.get("run_in_background", True))
+        and controller.tray_alive
+    )
+    if controller is not None:
+        controller.hidden_start = hidden
 
     url = server.url
     _say(f"CouchHop {__version__}")
@@ -139,6 +178,8 @@ def main(argv: list[str] | None = None) -> int:
     _say(f"  Data:  {paths.data_dir()}")
     if args.headless:
         _say("Press Ctrl+C to stop. OpenCode is restored to its normal connection on exit.")
+    elif hidden:
+        _say("Running in the background. Use the tray icon to open CouchHop.")
 
     rc = 0
     if args.headless:
@@ -155,6 +196,8 @@ def main(argv: list[str] | None = None) -> int:
                 stop_check=lambda: app.wait_for_shutdown(0),
                 icon=app_icon(),
                 profile_dir=paths.data_dir() / "window-profile",
+                hidden=hidden,
+                controller=controller,
             )
         except Exception as exc:
             _say(f"CouchHop window could not open: {exc}", err=True)
@@ -167,6 +210,11 @@ def main(argv: list[str] | None = None) -> int:
         app.stop()
     except Exception:
         pass
+    if controller is not None:
+        try:
+            controller.stop_tray()
+        except Exception:
+            pass
     return rc
 
 

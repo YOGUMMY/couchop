@@ -8,6 +8,8 @@ from typing import Any
 
 from .util import format_clock, format_duration, next_utc_midnight
 
+PROBE_TTL_SECONDS = 120.0
+
 
 class Guard:
     def __init__(self, app: Any) -> None:
@@ -155,12 +157,19 @@ class Guard:
             or app.opencode.model_for_session(sid)
         )
 
-        # 3. Test quota with a fresh probe chat before resuming, once per egress IP.
+        # 3. Test quota with a fresh probe chat before resuming. Cached probe
+        # results are only trusted briefly on the same egress IP, otherwise an
+        # old "works" verdict could hide an IP that has since been exhausted.
         probe = dict(st.get("last_probe") or {})
         probe_ip = str(probe.get("ip") or "")
         probe_verdict = str(probe.get("verdict") or "")
-        if settings.get("probe_before_resume", True) and probe_ip != current_ip:
-            if model:
+        probe_valid = False
+        if settings.get("probe_before_resume", True):
+            if self._probe_is_fresh(probe, current_ip, now):
+                probe_valid = True
+                probe_verdict = str(probe.get("verdict") or "unknown")
+                probe_ip = current_ip
+            elif model:
                 self._set_state("probing", "Testing free-tier quota with a fresh probe chat")
                 result = app.run_probe(model, reason="guard")
                 verdict = result.get("verdict", "unknown")
@@ -186,15 +195,18 @@ class Guard:
                         app.state.save()
                     probe_verdict = "works"
                     probe_ip = current_ip
+                    probe_valid = True
                 else:
                     self._emit_throttled("warn", "guard", f"Quota probe was inconclusive ({result.get('note') or 'no answer'}); trying the session directly.")
                     probe_verdict = "unknown"
                     probe_ip = current_ip
+                    probe_valid = True
             else:
                 self._emit_throttled("info", "guard", "No model detected for a quota probe; trying the session directly.")
 
-        # 4. Recover: try the old chat once on a working egress. If it still
-        # reports a free limit, immediately hand off to a brand-new chat seeded
+        # 4. Recover: try the old chat on a working egress. The first resume
+        # free-limit burns the current IP, hops, and retries the same chat on a
+        # fresh egress. If it refuses twice, hand off to a brand-new chat seeded
         # with compact context instead of forking or retrying the old chat.
         if "is_fork" not in session and sid:
             # Backfill lineage once for records created before fork tracking.
@@ -212,14 +224,15 @@ class Guard:
                 session["fork_of"] = fork_parent
         working_probe = bool(
             settings.get("probe_before_resume", True)
+            and probe_valid
             and probe_verdict == "works"
             and probe_ip == current_ip
         )
-        stale_before = bool(session.get("stale"))
-        stale = stale_before
+        stale = bool(session.get("stale"))
         title = str(session.get("title") or sid)
 
         if not stale:
+            failures_before = int(session.get("resume_free_limits") or 0)
             self._set_state("resuming", f"Trying old chat “{title}”")
             result = app.resume_session(sid, fork=False, manual=False)
             if result.get("ok"):
@@ -230,23 +243,67 @@ class Guard:
                 self.wake()
                 return
             if result.get("reason") == "free-limit":
-                if working_probe:
+                with app.state_lock:
+                    rec = (app.state.data.get("sessions") or {}).get(sid)
+                    failures = int((rec or {}).get("resume_free_limits") or 0)
+                    if failures <= failures_before:
+                        failures = failures_before + 1
+                        if isinstance(rec, dict):
+                            rec["resume_free_limits"] = failures
+                            app.state.save()
+                if failures >= 2:
                     app.mark_session_stale(
                         sid,
-                        "Old chat refused on a working egress; continuing in a fresh chat",
+                        "Old chat hit the free limit again after a fresh egress; continuing in a fresh chat",
                     )
                     self._emit_throttled(
                         "warn",
                         "guard",
-                        f"Old chat “{title}” still reports a free limit on a working egress; creating a fresh continuation chat.",
+                        f"Old chat “{title}” hit the free limit again after a fresh egress; creating a fresh continuation chat.",
                         10.0,
                     )
+                    stale = True
                 else:
-                    app.mark_session_stale(
-                        sid,
-                        "Old chat hit the free limit; trying a fresh continuation chat",
+                    # First resume free-limit on this chat: treat the current
+                    # egress as spent, hop, and retry the same chat once.
+                    reason = (
+                        "chat hit the free limit after a working probe"
+                        if working_probe
+                        else "chat hit the free limit on this egress"
                     )
-                stale = True
+                    with app.state_lock:
+                        st2 = app.state.data
+                        rec = (st2.get("sessions") or {}).get(sid)
+                        back_at = 0.0
+                        if isinstance(rec, dict):
+                            back_at = float(rec.get("back_at") or 0.0)
+                        if not back_at:
+                            back_at = float(result.get("back_at") or 0.0)
+                        now_ts = time.time()
+                        if not back_at or back_at <= now_ts:
+                            back_at = next_utc_midnight(now_ts)
+                        guard = st2.setdefault("guard", {})
+                        guard["consecutive_burned"] = int(guard.get("consecutive_burned") or 0) + 1
+                        consecutive = int(guard["consecutive_burned"])
+                        if isinstance(rec, dict):
+                            rec["stale"] = False
+                            rec["stale_at"] = 0.0
+                            rec["status"] = "blocked"
+                            rec["next_attempt_at"] = now_ts
+                        ip_now = str(st2.get("current_ip") or current_ip)
+                        if ip_now:
+                            app.burn_ip(ip_now, back_at, reason, sid)
+                        app.state.save()
+                    self._handle_burned_ip(
+                        lane,
+                        settings,
+                        ip_now,
+                        back_at,
+                        time.time(),
+                        reason=reason,
+                        consecutive=consecutive,
+                    )
+                    return
             else:
                 # Other errors: app.resume_session already scheduled a retry.
                 with app.state_lock:
@@ -266,15 +323,6 @@ class Guard:
                 self.wake()
                 return
             if result.get("reason") == "free-limit":
-                if not stale_before and not working_probe:
-                    # The old chat was never proven stale on a working egress;
-                    # keep it eligible so a fresh IP can resume it normally.
-                    with app.state_lock:
-                        rec = app.state.data.get("sessions", {}).get(sid)
-                        if isinstance(rec, dict):
-                            rec["stale"] = False
-                            rec["stale_at"] = 0.0
-                            app.state.save()
                 # app.continue_session already burned the IP and counted it.
                 with app.state_lock:
                     guard = app.state.data.setdefault("guard", {})
@@ -297,6 +345,23 @@ class Guard:
                 rec = app.state.data.get("sessions", {}).get(sid, {})
                 next_at = float(rec.get("next_attempt_at") or 0.0)
             self._set_state("watching", "Fresh continuation failed; will retry", next_at)
+
+    @staticmethod
+    def _probe_is_fresh(probe: dict[str, Any], current_ip: str, now: float) -> bool:
+        if not probe or not current_ip:
+            return False
+        if str(probe.get("ip") or "") != current_ip:
+            return False
+        if str(probe.get("verdict") or "") not in ("works", "spent", "unknown"):
+            return False
+        try:
+            at = float(probe.get("at") or 0.0)
+        except (TypeError, ValueError):
+            return False
+        if at <= 0:
+            return False
+        age = now - at
+        return -5.0 <= age <= PROBE_TTL_SECONDS
 
     def _pick_session(self, blocked: list[dict[str, Any]]) -> dict[str, Any] | None:
         """Pick the next due chat, promoting an original chat over its legacy forks."""

@@ -17,6 +17,26 @@
   };
   const modal = { kind: "", onConfirm: null };
 
+  const BASE_TITLE = "CouchHop — OpenCode Control Center";
+  const NOTIFY_FILTERS = [
+    ["all", "All"],
+    ["unread", "Unread"],
+    ["limit", "Limits"],
+    ["recovery", "Recovery"],
+    ["probe", "Probes"],
+    ["egress", "Egress"],
+    ["protection", "Protection"],
+    ["system", "System"],
+  ];
+  const notify = {
+    ready: false,
+    seen: new Set(),
+    maxId: 0,
+    fingerprint: "",
+    filter: "all",
+  };
+  let pendingSettings = location.hash === "#settings";
+
   /* ------------------------------------------------------------------ icons */
   const ICONS = {
     shield: '<path d="M12 3 5 6v5c0 4.4 2.9 8.3 7 9.5 4.1-1.2 7-5.1 7-9.5V6l-7-3z"/><path d="m9 12 2.2 2.2L15.2 10"/>',
@@ -52,6 +72,7 @@
     arrowUp: '<path d="M12 19V5"/><path d="m6 11 6-6 6 6"/>',
     arrowDown: '<path d="M12 5v14"/><path d="m18 13-6 6-6-6"/>',
     pulse: '<path d="M3 12h4l2.5-7 4.5 14 2.5-7H21"/>',
+    bell: '<path d="M6 9a6 6 0 0 1 12 0c0 5 2 6.5 2 6.5H4S6 14 6 9z"/><path d="M10 19a2.2 2.2 0 0 0 4 0"/>',
   };
 
   function icon(name) {
@@ -311,6 +332,82 @@
     return `Last probe: ${v} · ${fmtAgo(lp.at)}`;
   }
 
+  function notificationCategory(category) {
+    const map = {
+      limit: { label: "Limit", icon: "alert" },
+      recovery: { label: "Recovery", icon: "sparkles" },
+      probe: { label: "Probe", icon: "activity" },
+      egress: { label: "Egress", icon: "hop" },
+      protection: { label: "Protection", icon: "shield" },
+      system: { label: "System", icon: "server" },
+    };
+    return map[category] || { label: category ? String(category) : "Notice", icon: "info" };
+  }
+
+  function notificationFingerprint(items) {
+    return `${notify.filter}|` + items.map((i) => `${i.id}:${i.read ? 1 : 0}`).join(",");
+  }
+
+  function syncBell(data) {
+    const n = data?.notifications || {};
+    const unread = Number(n.unread) || 0;
+    const total = Number(n.total) || 0;
+    const enabled = n.enabled !== false;
+    const bell = $("#btn-notifications");
+    const badge = $("#bell-badge");
+    if (badge) {
+      badge.textContent = unread > 99 ? "99+" : String(unread);
+      badge.classList.toggle("hidden", unread <= 0);
+    }
+    if (bell) {
+      bell.classList.toggle("has-unread", unread > 0);
+      bell.classList.toggle("is-muted", !enabled);
+      bell.setAttribute("aria-label", unread > 0 ? `Notifications, ${unread} unread` : "Notifications");
+      bell.title = !enabled
+        ? "Notifications are turned off in Settings"
+        : unread > 0
+          ? `${unread} unread notification${unread === 1 ? "" : "s"} · ${total} total`
+          : total
+            ? `Notifications · ${total} recent`
+            : "Notifications";
+    }
+    document.title = unread > 0 ? `(${unread > 99 ? "99+" : unread}) ${BASE_TITLE}` : BASE_TITLE;
+  }
+
+  function syncNotifications(data) {
+    const n = data?.notifications || {};
+    const items = Array.isArray(n.items) ? n.items : [];
+    const ids = items.map((i) => String(i.id));
+    const maxId = items.reduce((m, i) => Math.max(m, Number(i.id) || 0), 0);
+    if (!notify.ready) {
+      notify.ready = true;
+      notify.seen = new Set(ids);
+      notify.maxId = maxId;
+      return;
+    }
+    if (maxId < notify.maxId) {
+      // The backend restarted and notification ids start over; re-seed quietly.
+      notify.seen = new Set(ids);
+      notify.maxId = maxId;
+      if (modal.kind === "notifications") renderNotificationsModal();
+      return;
+    }
+    const fresh = items.filter((i) => !notify.seen.has(String(i.id)));
+    if (!fresh.length) return;
+    for (const item of fresh) notify.seen.add(String(item.id));
+    notify.maxId = Math.max(notify.maxId, maxId);
+    const toToast = fresh.filter((i) => !i.read).slice(0, 3);
+    for (const item of toToast) {
+      const tone = ["info", "ok", "warn", "error"].includes(item.tone) ? item.tone : "info";
+      toast(String(item.message || item.title || "CouchHop notification"), tone, tone === "error" ? 8000 : 6000);
+    }
+    if (fresh.length > toToast.length) {
+      const extra = fresh.length - toToast.length;
+      toast(`+${extra} more notification${extra === 1 ? "" : "s"} in the bell menu.`, "info", 4500);
+    }
+    if (modal.kind === "notifications") renderNotificationsModal();
+  }
+
   /* ------------------------------------------------------------------ render */
   function showPanels() {
     $("#guard-panel")?.classList.remove("hidden");
@@ -329,6 +426,7 @@
       scrolls[key] = el.scrollTop;
     });
     renderTopbar(data);
+    syncNotifications(data);
     renderProtection(data);
     renderGuard(data);
     renderStats(data);
@@ -340,6 +438,7 @@
       const key = el.classList.contains("session-list") ? "sessions" : "activity";
       if (scrolls[key] !== undefined) el.scrollTop = scrolls[key];
     });
+    maybeOpenPendingSettings();
   }
 
   function renderTopbar(data) {
@@ -356,6 +455,7 @@
       return;
     }
     if (rail) rail.classList.remove("is-offline");
+    syncBell(data);
     const on = Boolean(data.app.protection);
     setPill(protPill, on ? "ok" : "dim", on ? "PROTECTED" : "PAUSED");
     if (protPill) protPill.title = on ? "Protection is on" : "Protection is paused";
@@ -1008,6 +1108,33 @@
       `<button class="btn btn-ghost btn-sm" type="button" data-action="launch" ${canClick ? "" : "disabled"}>${icon("play")} Launch</button>`,
     ));
 
+    const appDesktop = data.app?.desktop || {};
+    const appStartup = data.app?.startup || {};
+    const deskParts = [];
+    if (appDesktop.mode === "webview") deskParts.push("Desktop app window");
+    else if (appDesktop.mode === "browser") deskParts.push("App window");
+    else deskParts.push("Headless / local API");
+    if (appDesktop.background) deskParts.push("running in background");
+    else if (appDesktop.window) deskParts.push("window open");
+    if (appDesktop.tray) deskParts.push("tray active");
+    else if (appDesktop.mode && appDesktop.mode !== "headless") deskParts.push("tray unavailable");
+    if (appStartup.supported) {
+      if (appStartup.registered && appStartup.enabled) deskParts.push("starts with Windows");
+      else if (appStartup.enabled) deskParts.push("startup entry missing");
+      else if (appStartup.registered) deskParts.push("startup entry present while off");
+      else deskParts.push("Windows startup off");
+    } else {
+      deskParts.push("Windows startup unavailable");
+    }
+    const deskTone = appDesktop.tray || appDesktop.window ? "ok" : appDesktop.mode === "headless" ? "info" : "warn";
+    rowList.push(diagRow(
+      "Desktop & startup",
+      deskTone,
+      esc(deskParts.join(" · ")),
+      "",
+      `<button class="btn btn-ghost btn-sm" type="button" data-action="settings">${icon("sliders")} Background settings</button>`,
+    ));
+
     let wireTone = "info";
     let wireVal = "Direct connection — no proxy environment variables";
     if (wiring.wired_to_couchhop) {
@@ -1076,7 +1203,7 @@
         <div class="panel-head-copy">
           <div class="eyebrow">System</div>
           <h2 class="panel-title">Diagnostics</h2>
-          <div class="panel-sub">Live checks for WARP, OpenCode, local proxy, and safe config backups.</div>
+          <div class="panel-sub">Live checks for WARP, OpenCode, desktop startup, local proxy, and safe config backups.</div>
         </div>
         <div class="panel-actions">
           <span class="badge ${data.app.protection && wiring.wired_to_couchhop ? "badge-resolved" : "badge-dim"}">${data.app.protection && wiring.wired_to_couchhop ? "Fully wired" : "Check wiring"}</span>
@@ -1092,6 +1219,138 @@
   }
 
   /* ------------------------------------------------------------------ modals */
+  function renderNotificationsModal() {
+    const host = $("#notify-modal-body");
+    if (!host || !state.data) return;
+    const n = state.data.notifications || {};
+    const items = Array.isArray(n.items) ? n.items : [];
+    const unread = Number(n.unread) || 0;
+    const cats = {};
+    items.forEach((item) => {
+      const c = String(item.category || "system");
+      cats[c] = (cats[c] || 0) + 1;
+    });
+    if (!NOTIFY_FILTERS.some(([id]) => id === notify.filter)) notify.filter = "all";
+    const filtered = items.filter((item) => {
+      if (notify.filter === "all") return true;
+      if (notify.filter === "unread") return !item.read;
+      return String(item.category || "system") === notify.filter;
+    });
+    const chips = NOTIFY_FILTERS.map(([id, label]) => {
+      const count = id === "all" ? items.length : id === "unread" ? unread : (cats[id] || 0);
+      const disabled = id !== "all" && id !== "unread" && count === 0 ? "disabled" : "";
+      return `<button class="notify-chip ${notify.filter === id ? "active" : ""}" type="button" data-action="notify-filter" data-filter="${esc(id)}" aria-pressed="${notify.filter === id}" ${disabled}>${esc(label)}${count ? `<span class="chip-count">${esc(count)}</span>` : ""}</button>`;
+    }).join("");
+    const rows = filtered.map((item) => {
+      const meta = notificationCategory(item.category);
+      const tone = ["info", "ok", "warn", "error"].includes(item.tone) ? item.tone : "info";
+      return `<button class="notify-item tone-${tone}${item.read ? "" : " unread"}" type="button" data-action="notify-read" data-id="${esc(item.id)}" title="${item.read ? "Read" : "Click to mark read"}">
+        <span class="notify-icon">${icon(meta.icon)}</span>
+        <span class="notify-copy">
+          <span class="notify-top">
+            <span class="notify-title">${esc(item.title || meta.label)}</span>
+            <span class="notify-time">${esc(fmtAgo(item.ts))}</span>
+          </span>
+          <span class="notify-msg">${esc(item.message || "")}</span>
+          <span class="notify-meta">
+            <span class="notify-cat">${esc(meta.label)}</span>
+            ${item.native ? `<span class="notify-native">${icon("bell")} Tray alert</span>` : ""}
+          </span>
+        </span>
+        ${item.read ? "" : '<span class="notify-unread-dot" aria-label="Unread"></span>'}
+      </button>`;
+    }).join("");
+    const notes = [];
+    if (n.enabled === false) {
+      notes.push(`<div class="modal-note warn"><strong>Notifications are off.</strong> Turn them on in Settings → Background &amp; notifications.</div>`);
+    } else if (n.native === false) {
+      notes.push(`<div class="modal-note">Tray balloons are not available in this session. New alerts still appear here and as in-app toasts while the window is open.</div>`);
+    }
+    const emptyText = items.length
+      ? (notify.filter === "unread" ? "You are all caught up." : "Nothing in this category yet.")
+      : "CouchHop will announce free limits, egress hops, quota probes, and recovery actions here.";
+    host.innerHTML = `
+      <div class="notify-toolbar">
+        <div class="notify-chips" role="group" aria-label="Filter notifications">${chips}</div>
+        <div class="notify-tools">
+          <button class="btn btn-ghost btn-sm" type="button" data-action="notify-read-all" ${unread ? "" : "disabled"}>${icon("check")} Mark all read</button>
+          <button class="btn btn-ghost btn-sm" type="button" data-action="notify-clear" ${items.length ? "" : "disabled"}>${icon("trash")} Clear all</button>
+        </div>
+      </div>
+      ${notes.join("")}
+      ${filtered.length ? `<div class="notify-list">${rows}</div>` : `<div class="notify-empty">${icon("bell")}<div class="notify-empty-title">${esc(emptyText)}</div></div>`}
+      <div class="modal-actions notify-foot">
+        <span class="notify-count">${items.length} kept locally · ${unread} unread</span>
+        <span class="spacer"></span>
+        <button class="btn btn-primary btn-sm" type="button" data-action="close-modal">${icon("check")} Done</button>
+      </div>`;
+    notify.fingerprint = notificationFingerprint(items);
+  }
+
+  function openNotificationsModal() {
+    if (!state.data) return;
+    openModal(modalShell({
+      title: "Notifications",
+      sub: "Free limits, egress hops, quota probes, and recovery actions as they happen.",
+      body: `<div id="notify-modal-body"></div>`,
+    }), { kind: "notifications", focus: ".modal-close" });
+    renderNotificationsModal();
+  }
+
+  async function markNotificationsRead({ ids = null, all = false } = {}) {
+    const data = state.data;
+    if (!data) return;
+    const snap = data.notifications || (data.notifications = {});
+    const items = Array.isArray(snap.items) ? snap.items : [];
+    const wanted = new Set((ids || []).map(String));
+    let changed = 0;
+    for (const item of items) {
+      if (!item.read && (all || wanted.has(String(item.id)))) {
+        item.read = true;
+        changed += 1;
+      }
+    }
+    if (!changed) return;
+    snap.unread = Math.max(0, (Number(snap.unread) || 0) - changed);
+    syncBell(data);
+    if (modal.kind === "notifications") renderNotificationsModal();
+    try {
+      const res = await api("/api/notifications/read", all ? { all: true } : { ids: ids || [] });
+      if (state.data && res && res.notifications) state.data.notifications = res.notifications;
+    } catch (err) {
+      toast(err.message || String(err), "error");
+    } finally {
+      if (state.data) syncBell(state.data);
+      if (modal.kind === "notifications") renderNotificationsModal();
+    }
+  }
+
+  async function clearNotifications() {
+    const data = state.data;
+    if (!data) return;
+    data.notifications = { ...(data.notifications || {}), items: [], unread: 0, total: 0 };
+    syncBell(data);
+    if (modal.kind === "notifications") renderNotificationsModal();
+    try {
+      const res = await api("/api/notifications/clear", {});
+      if (state.data && res && res.notifications) state.data.notifications = res.notifications;
+    } catch (err) {
+      toast(err.message || String(err), "error");
+    } finally {
+      if (state.data) syncBell(state.data);
+      if (modal.kind === "notifications") renderNotificationsModal();
+    }
+  }
+
+  function maybeOpenPendingSettings() {
+    if (!pendingSettings || !state.data) return;
+    pendingSettings = false;
+    if (location.hash === "#settings") {
+      try { history.replaceState(null, "", location.pathname + location.search); } catch (_err) { /* ignore */ }
+    }
+    if (!modal.kind) openSettingsModal();
+  }
+
   function openSettingsModal() {
     const data = state.data;
     if (!data) return;
@@ -1106,6 +1365,32 @@
       <div class="check-copy"><div class="check-title">${esc(title)}</div><div class="check-desc">${esc(desc)}</div></div>
       <button class="switch" type="button" role="switch" aria-checked="${Boolean(s[key])}" aria-label="${esc(title)}" data-action="modal-setting" data-setting="${esc(key)}"></button>
     </div>`).join("");
+
+    const backgroundRows = [
+      ["start_on_login", "Start with Windows", "Launch CouchHop in the background when you sign in."],
+      ["run_in_background", "Keep running in the background", "Closing the window hides CouchHop to the tray so proxy and recovery keep working."],
+      ["notifications_enabled", "Notifications", "Announce free limits, egress hops, probes, and recovery actions with tray balloons and toasts."],
+    ].map(([key, title, desc]) => `<div class="check-row">
+      <div class="check-copy"><div class="check-title">${esc(title)}</div><div class="check-desc">${esc(desc)}</div></div>
+      <button class="switch" type="button" role="switch" aria-checked="${Boolean(s[key])}" aria-label="${esc(title)}" data-action="modal-setting" data-setting="${esc(key)}"></button>
+    </div>`).join("");
+
+    const desktop = data.app.desktop || {};
+    const startup = data.app.startup || {};
+    const statusItems = [];
+    if (desktop.tray) statusItems.push(`<span class="setting-status-item ok">${icon("bell")} Tray active</span>`);
+    if (desktop.background) statusItems.push(`<span class="setting-status-item ok">${icon("desktop")} Running in background</span>`);
+    else if (desktop.window) statusItems.push(`<span class="setting-status-item">${icon("desktop")} Window open</span>`);
+    else if (desktop.mode && desktop.mode !== "headless") statusItems.push(`<span class="setting-status-item dim">${icon("desktop")} Window hidden</span>`);
+    else statusItems.push(`<span class="setting-status-item dim">${icon("server")} Headless / API only</span>`);
+    if (startup.supported) {
+      if (startup.registered && startup.enabled) statusItems.push(`<span class="setting-status-item ok">${icon("check")} Starts with Windows</span>`);
+      else if (startup.enabled) statusItems.push(`<span class="setting-status-item warn">${icon("alert")} Startup entry not registered</span>`);
+      else if (startup.registered) statusItems.push(`<span class="setting-status-item warn">${icon("alert")} Startup entry still present</span>`);
+      else statusItems.push(`<span class="setting-status-item">${icon("power")} Windows startup off</span>`);
+    } else {
+      statusItems.push(`<span class="setting-status-item dim">${icon("info")} Windows startup unavailable</span>`);
+    }
 
     const numField = (name, label, value, min, max, hint = "") => `<div class="field">
       <label class="field-label" for="set-${name}">${esc(label)}</label>
@@ -1130,6 +1415,12 @@
           ${checkRows}
         </div>
         <div class="form-section">
+          <div class="form-section-title">Background &amp; notifications</div>
+          ${backgroundRows}
+          <div class="setting-status">${statusItems.join("")}</div>
+          <div class="field-hint">Saved changes update the Windows startup entry immediately. Tray balloons and toasts announce free limits, hops, probes, and recovery even while the window is hidden. Open the bell in the header to review recent notifications.</div>
+        </div>
+        <div class="form-section">
           <div class="form-section-title">Timing &amp; limits</div>
           <div class="field-grid">
             ${numField("probe_timeout", "Probe timeout (seconds)", s.probe_timeout, 10, 180)}
@@ -1148,7 +1439,7 @@
 
     openModal(modalShell({
       title: "Settings",
-      sub: "Recovery behavior, timeouts, and custom egress. Changes apply immediately.",
+      sub: "Recovery behavior, background, notifications, and custom egress. Changes apply immediately.",
       body,
     }), { kind: "settings", focus: "#set-probe_model" });
   }
@@ -1588,6 +1879,20 @@
       case "check-ip": runTask(doCheckIp); return;
       case "wake": runTask(doWake); return;
       case "settings": openSettingsModal(); return;
+      case "notifications": openNotificationsModal(); return;
+      case "notify-filter":
+        notify.filter = el.dataset.filter || "all";
+        renderNotificationsModal();
+        return;
+      case "notify-read":
+        markNotificationsRead({ ids: [el.dataset.id || ""] });
+        return;
+      case "notify-read-all":
+        markNotificationsRead({ all: true });
+        return;
+      case "notify-clear":
+        clearNotifications();
+        return;
       case "launch": openLaunchModal(); return;
       case "launch-now": {
         const targetName = el.dataset.target === "cli" ? "cli" : "desktop";
@@ -1778,6 +2083,15 @@
       state.polling = false;
     }
   }
+
+  window.couchhopOpenSettings = () => openSettingsModal();
+  window.addEventListener("hashchange", () => {
+    if (location.hash !== "#settings") return;
+    try { history.replaceState(null, "", location.pathname + location.search); } catch (_err) { /* ignore */ }
+    pendingSettings = false;
+    if (state.data) openSettingsModal();
+    else pendingSettings = true;
+  });
 
   setInterval(() => { refreshState(); }, 2000);
   document.addEventListener("visibilitychange", () => {

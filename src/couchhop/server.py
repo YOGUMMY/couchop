@@ -269,6 +269,10 @@ class _Handler(BaseHTTPRequestHandler):
             return app.open_folder(str(data.get("which") or "data"))
         if path == "/api/open-link":
             return app.open_link(str(data.get("target") or "github"))
+        if path == "/api/notifications/read":
+            return app.mark_notifications_read(mark_all=bool(data.get("all")), ids=data.get("ids"))
+        if path == "/api/notifications/clear":
+            return app.clear_notifications()
         if path == "/api/shutdown":
             threading.Timer(0.25, app.request_shutdown).start()
             return {"ok": True, "message": "CouchHop is shutting down."}

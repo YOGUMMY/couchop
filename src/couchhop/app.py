@@ -9,10 +9,11 @@ import threading
 import time
 from typing import Any
 
-from . import __version__
+from . import __version__, startup
 from .egress import EgressManager, LANE_LABELS
 from .events import EventBus
 from .guard import Guard
+from .notifications import NotificationCenter
 from .opencode import OpenCodeClient
 from .paths import Paths
 from .proxy import LocalProxy
@@ -49,11 +50,13 @@ class CouchHopApp:
         *,
         ui_port: int | None = None,
         proxy_port: int | None = None,
+        startup_registry: Any = None,
     ) -> None:
         self.paths = paths or Paths()
         self.paths.ensure_data_dir()
         self.events = EventBus(self.paths.log_file())
         self.settings = SettingsStore(self.paths.settings_file())
+        self.startup_registry = startup_registry
         if ui_port is not None or proxy_port is not None:
             patch: dict[str, Any] = {}
             if ui_port is not None:
@@ -69,6 +72,9 @@ class CouchHopApp:
         self.proxy = LocalProxy("127.0.0.1", int(self.settings.get("proxy_port", 42828)), self._upstream_provider, self.events)
         self.watcher = OpenCodeWatcher(self)
         self.guard = Guard(self)
+        self.notifications = NotificationCenter(self.events, self.settings)
+        self._desktop_controller: Any = None
+        self._desktop_mode = "headless"
         self.started_at = time.time()
         self._shutdown_event = threading.Event()
         self._stop_done = False
@@ -173,6 +179,7 @@ class CouchHopApp:
         with self.state_lock:
             self.state.save()
         self.events.emit("info", "app", "CouchHop stopped.")
+        self.notifications.close()
         self._shutdown_event.set()
 
     def request_shutdown(self) -> None:
@@ -180,6 +187,59 @@ class CouchHopApp:
 
     def wait_for_shutdown(self, timeout: float | None = None) -> bool:
         return self._shutdown_event.wait(timeout)
+
+    # ------------------------------------------------------------------ desktop / startup / notifications
+    def set_notifier(self, fn: Any) -> None:
+        self.notifications.set_notifier(fn if callable(fn) else None)
+
+    def set_desktop(self, controller: Any, mode: str | None = None) -> None:
+        self._desktop_controller = controller
+        if controller is None:
+            self._desktop_mode = str(mode or "headless")
+        else:
+            self._desktop_mode = str(mode or getattr(controller, "mode", None) or "headless")
+
+    def desktop_status(self) -> dict[str, Any]:
+        controller = self._desktop_controller
+        if controller is not None:
+            try:
+                status = controller.status()
+                if isinstance(status, dict):
+                    return status
+            except Exception:
+                pass
+        return {
+            "mode": self._desktop_mode,
+            "tray": False,
+            "window": False,
+            "background": False,
+            "quitting": False,
+        }
+
+    def startup_status(self) -> dict[str, bool]:
+        try:
+            enabled = bool(self.settings.get("start_on_login", True))
+            return startup.status(enabled, self.startup_registry)
+        except Exception:
+            return {"supported": False, "registered": False, "enabled": False}
+
+    def mark_notifications_read(self, mark_all: bool = False, ids: Any = None) -> dict[str, Any]:
+        count = self.notifications.mark_read(mark_all=mark_all, ids=ids)
+        return {
+            "ok": True,
+            "count": count,
+            "message": "",
+            "notifications": self.notifications.snapshot(),
+        }
+
+    def clear_notifications(self) -> dict[str, Any]:
+        count = self.notifications.clear()
+        return {
+            "ok": True,
+            "count": count,
+            "message": "",
+            "notifications": self.notifications.snapshot(),
+        }
 
     # ------------------------------------------------------------------ probe IDs / ignored sessions
     def note_probe_session(self, sid: str) -> None:
@@ -298,6 +358,9 @@ class CouchHopApp:
             if existing and float(existing.get("until") or 0) >= until:
                 return
             burned[ip] = {"at": now, "until": until, "reason": reason, "session": session}
+            lp = self.state.data.get("last_probe") or {}
+            if lp and str(lp.get("ip") or "") == ip:
+                self.state.data["last_probe"] = {}
             self.state.save()
 
     # ------------------------------------------------------------------ IP refresh
@@ -579,9 +642,7 @@ class CouchHopApp:
                 existing_copy = None
         if existing_copy:
             status = existing_copy.get("status")
-            if status == "handed_off":
-                return
-            if status == "resolved" and created_ms_int > 0:
+            if status in ("resolved", "handed_off") and created_ms_int > 0:
                 resolved_at = float(existing_copy.get("resolved_at") or 0.0)
                 if resolved_at and created_ms_int <= resolved_at * 1000.0:
                     return
@@ -597,6 +658,7 @@ class CouchHopApp:
         is_fork = bool(fork_parent)
         new_session = False
         duplicate = False
+        reopened = False
         with self.state_lock:
             st = self.state.data
             sessions = st.setdefault("sessions", {})
@@ -645,6 +707,7 @@ class CouchHopApp:
                     "handoff_to": "",
                     "handoff_title": "",
                     "handoff_context": {},
+                    "resume_free_limits": 0,
                 }
                 sessions[sid] = rec
             else:
@@ -674,7 +737,10 @@ class CouchHopApp:
                     rec["back_at"] = back_at
                     rec["last_failure"] = "free-limit"
                     rec["note"] = "Free usage limit reached"
-                    if rec.get("status") == "resolved":
+                    if rec.get("status") in ("resolved", "handed_off"):
+                        # A genuinely newer error (or a log-source error) means
+                        # the chat was used again after finishing/handing off.
+                        reopened = True
                         rec["status"] = "blocked"
                         rec["attempts"] = 0
                         rec["handoff_attempts"] = 0
@@ -685,11 +751,17 @@ class CouchHopApp:
                         rec["handoff_to"] = ""
                         rec["handoff_title"] = ""
                         rec["handoff_context"] = {}
+                        rec["resume_free_limits"] = 0
                         rec["next_attempt_at"] = now
                     elif rec.get("status") != "resuming":
                         rec["status"] = "blocked"
                         if not rec.get("next_attempt_at") or float(rec.get("next_attempt_at") or 0.0) < now:
                             rec["next_attempt_at"] = now
+            # A new or reopened block invalidates a cached probe on this egress.
+            if not duplicate and (new_session or reopened):
+                lp = st.get("last_probe") or {}
+                if lp and str(lp.get("ip") or "") == str(st.get("current_ip") or ""):
+                    st["last_probe"] = {}
             # Never burn the current IP just because an old chat reports a
             # free limit: a live error may be stale or session-specific. The
             # guard decides via a fresh probe/continuation, or the outcome burns it.
@@ -738,6 +810,7 @@ class CouchHopApp:
             "handoff_title": "",
             "handoff_context": {},
             "next_attempt_at": 0.0,
+            "resume_free_limits": 0,
         }
         sessions[sid] = rec
         return rec
@@ -818,6 +891,8 @@ class CouchHopApp:
         self.events.emit("info", "resume", f"Trying old chat “{title}”…")
         result = self.opencode.resume_session(sid, model, self.proxy.port, fork=False, timeout=float(settings.get("resume_timeout", 60)))
         now = time.time()
+        resume_back_at = 0.0
+        resume_retry_ms = 0
         with self.state_lock:
             st = self.state.data
             sessions = st.setdefault("sessions", {})
@@ -835,6 +910,7 @@ class CouchHopApp:
                 cur["resolved_at"] = now
                 cur["last_failure"] = ""
                 cur["stale"] = False
+                cur["resume_free_limits"] = 0
                 cur["note"] = result.get("note") or "continue delivered"
                 cur["next_attempt_at"] = 0.0
                 stats["resumes"] = int(stats.get("resumes") or 0) + 1
@@ -844,10 +920,21 @@ class CouchHopApp:
                 cur["note"] = str(result.get("note") or "resume failed")
                 cur["status"] = "blocked"
                 if reason == "free-limit":
+                    try:
+                        resume_retry_ms = int(result.get("retry_after_ms") or 0)
+                    except (TypeError, ValueError):
+                        resume_retry_ms = 0
+                    resume_back_at = float(result.get("back_at") or 0.0) or next_utc_midnight(now)
+                    cur["retry_after_ms"] = resume_retry_ms
+                    cur["back_at"] = resume_back_at
+                    cur["resume_free_limits"] = int(cur.get("resume_free_limits") or 0) + 1
                     cur["next_attempt_at"] = now + 5.0
                 else:
                     cur["next_attempt_at"] = now + 30.0
             self.state.save()
+        if result.get("reason") == "free-limit":
+            result["back_at"] = float(result.get("back_at") or resume_back_at)
+            result["retry_after_ms"] = int(result.get("retry_after_ms") or resume_retry_ms)
         if result.get("ok"):
             self.events.emit("ok", "resume", f"Resumed “{title}”.")
             self.wake_guard()
@@ -919,6 +1006,7 @@ class CouchHopApp:
                 cur["last_failure"] = ""
                 cur["stale"] = False
                 cur["stale_at"] = 0.0
+                cur["resume_free_limits"] = 0
                 cur["note"] = "Continued in a fresh chat"
                 cur["next_attempt_at"] = 0.0
                 superseded = self._supersede_forks_locked(sid, new_sid, new_title)
@@ -1141,10 +1229,34 @@ class CouchHopApp:
             return {"ok": False, "message": "Settings must be an object."}
         clean = {k: v for k, v in patch.items() if k != "lane"}
         with self.action_lock:
+            before = self.settings.all()
             try:
                 updated = self.settings.update(clean)
             except ValueError as exc:
                 return {"ok": False, "message": str(exc)}
+            if "start_on_login" in clean:
+                before_enabled = bool(before.get("start_on_login", True))
+                after_enabled = bool(updated.get("start_on_login", True))
+                if before_enabled != after_enabled:
+                    ok = False
+                    try:
+                        ok, _msg = startup.sync(after_enabled, registry=self.startup_registry)
+                    except Exception:
+                        ok = False
+                    if not ok:
+                        try:
+                            self.settings.update({"start_on_login": before_enabled})
+                        except Exception:
+                            pass
+                        try:
+                            startup.sync(before_enabled, registry=self.startup_registry)
+                        except Exception:
+                            pass
+                        return {
+                            "ok": False,
+                            "message": "Could not update the Windows startup entry. The setting was not changed.",
+                            "settings": self.settings.all(),
+                        }
             self.events.emit("info", "settings", "Settings updated.")
             self.wake_guard()
             return {"ok": True, "message": "Settings saved.", "settings": updated}
@@ -1299,6 +1411,7 @@ class CouchHopApp:
             r.setdefault("handoff_to", "")
             r.setdefault("handoff_title", "")
             r.setdefault("handoff_context", {})
+            r.setdefault("resume_free_limits", 0)
             sessions.append(r)
         order = {"blocked": 0, "resuming": 1, "handed_off": 2, "resolved": 3}
         sessions.sort(key=lambda r: (order.get(r.get("status"), 9), -float(r.get("last_seen") or 0.0)))
@@ -1338,6 +1451,8 @@ class CouchHopApp:
                 "data_dir": str(self.paths.data_dir()),
                 "protection": bool(st.get("protection")),
                 "settings": settings,
+                "desktop": self.desktop_status(),
+                "startup": self.startup_status(),
             },
             "egress": {
                 **egress_status,
@@ -1359,6 +1474,7 @@ class CouchHopApp:
             "handoffs": handoffs,
             "stats": stats,
             "events": events,
+            "notifications": self.notifications.snapshot(),
             "last_probe": st.get("last_probe") or {},
             "last_error": st.get("last_error") or "",
             "hop_count": int(st.get("hop_count") or 0),

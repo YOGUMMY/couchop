@@ -24,6 +24,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "resume_timeout": 60,
     "max_hops_without_success": 3,
     "restore_direct_on_exit": True,
+    "start_on_login": True,
+    "run_in_background": True,
+    "notifications_enabled": True,
     "ui_port": 42817,
     "proxy_port": 42828,
     "ip_refresh_seconds": 90,
@@ -125,7 +128,16 @@ class SettingsStore:
         d["ui_port"] = _as_int(d.get("ui_port"), 42817, 1, 65535)
         d["proxy_port"] = _as_int(d.get("proxy_port"), 42828, 1, 65535)
         d["ip_refresh_seconds"] = _as_int(d.get("ip_refresh_seconds"), 90, 15, 3600)
-        for key in ("auto_resume", "probe_before_resume", "auto_hop_idle", "restore_direct_on_exit", "probe_cleanup"):
+        for key in (
+            "auto_resume",
+            "probe_before_resume",
+            "auto_hop_idle",
+            "restore_direct_on_exit",
+            "probe_cleanup",
+            "start_on_login",
+            "run_in_background",
+            "notifications_enabled",
+        ):
             d[key] = _as_bool(d.get(key), bool(DEFAULT_SETTINGS[key]))
 
     def all(self) -> dict[str, Any]:

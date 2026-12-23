@@ -27,8 +27,9 @@ class OpenCodeWatcher:
         self.events = app.events
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._last_seq = 0
+        self._last_rowid = 0
         self._log_offset = 0
+        self._log_partial = b""
         self._last_error_emit = 0.0
         self._last_error_msg = ""
 
@@ -77,27 +78,42 @@ class OpenCodeWatcher:
             return None
 
     # ------------------------------------------------------------------ initialization
+    def _db_max_rowid(self, con: sqlite3.Connection) -> int:
+        row = con.execute("SELECT COALESCE(MAX(rowid), 0) AS m FROM session_message").fetchone()
+        return int(row["m"] or 0) if row else 0
+
+    def _scan_recent_errors(self, con: sqlite3.Connection, *, live: bool, source: str) -> None:
+        """Forward recent free-limit rows only, newest first.
+
+        ``session_message.seq`` is per-session, so recent chats can have tiny
+        sequence numbers even while an old long chat owns the global maximum.
+        Filtering in SQL keeps this scan fast on multi-GB databases.
+        """
+        since = now_ms() - 2 * 60 * 60 * 1000
+        rows = con.execute(
+            "SELECT rowid AS rid, session_id, seq, time_created, data FROM session_message "
+            "WHERE type = 'assistant' AND time_created >= ? "
+            "AND (data LIKE '%free-limit%' OR data LIKE '%FreeUsageLimit%' OR data LIKE '%free usage limit%') "
+            "ORDER BY time_created DESC, rowid DESC LIMIT 500",
+            (since,),
+        ).fetchall()
+        for r in rows:
+            self._handle_assistant_row(r, live=live, source=source)
+
     def _initialize(self) -> None:
         con = self._connect()
         if con is not None:
             try:
-                row = con.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM session_message").fetchone()
-                max_seq = int(row["m"] or 0) if row else 0
-                since = now_ms() - 2 * 60 * 60 * 1000
-                rows = con.execute(
-                    "SELECT session_id, seq, time_created, data FROM session_message "
-                    "WHERE type = 'assistant' AND time_created >= ? ORDER BY seq ASC LIMIT 2000",
-                    (since,),
-                ).fetchall()
-                for r in rows:
-                    self._handle_assistant_row(r, live=False, source="db-scan")
-                self._last_seq = max_seq
+                max_rowid = self._db_max_rowid(con)
+                self._scan_recent_errors(con, live=False, source="db-scan")
+                self._last_rowid = max_rowid
             except Exception as exc:
                 self._warn(f"Initial database scan failed: {exc}")
             finally:
                 con.close()
 
         log = self.paths.opencode_log()
+        self._log_partial = b""
         try:
             self._log_offset = log.stat().st_size if log.is_file() else 0
         except OSError:
@@ -109,16 +125,24 @@ class OpenCodeWatcher:
         if con is None:
             return
         try:
+            max_rowid = self._db_max_rowid(con)
+            if max_rowid < self._last_rowid:
+                # The database was recreated or its rowids moved backwards.
+                self._scan_recent_errors(con, live=False, source="db-scan")
+                self._last_rowid = max_rowid
+                return
             rows = con.execute(
-                "SELECT session_id, seq, type, time_created, data FROM session_message "
-                "WHERE seq > ? ORDER BY seq ASC LIMIT 250",
-                (self._last_seq,),
+                "SELECT rowid AS rid, session_id, seq, type, time_created, data FROM session_message "
+                "WHERE rowid > ? ORDER BY rowid ASC LIMIT 250",
+                (self._last_rowid,),
             ).fetchall()
             for r in rows:
                 try:
-                    self._last_seq = max(self._last_seq, int(r["seq"] or 0))
-                except (TypeError, ValueError):
-                    pass
+                    rid = int(r["rid"] or 0)
+                except (TypeError, ValueError, IndexError):
+                    rid = 0
+                if rid > self._last_rowid:
+                    self._last_rowid = rid
                 if r["type"] == "assistant":
                     self._handle_assistant_row(r, live=True, source="db")
         finally:
@@ -168,6 +192,7 @@ class OpenCodeWatcher:
             return
         if size < self._log_offset:
             self._log_offset = 0
+            self._log_partial = b""
         if size == self._log_offset:
             return
         try:
@@ -177,8 +202,16 @@ class OpenCodeWatcher:
             self._log_offset += len(chunk)
         except OSError:
             return
-        text = chunk.decode("utf-8", errors="replace")
-        for line in text.splitlines():
+        if not chunk:
+            return
+        data = self._log_partial + chunk
+        parts = data.split(b"\n")
+        # Keep the trailing partial line until its newline is written.
+        self._log_partial = parts.pop()
+        if len(self._log_partial) > 1048576:
+            self._log_partial = self._log_partial[-262144:]
+        for raw in parts:
+            line = raw.rstrip(b"\r").decode("utf-8", errors="replace")
             low = line.lower()
             if not any(marker in low for marker in _FREE_LIMIT_MARKERS):
                 continue

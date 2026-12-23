@@ -939,6 +939,37 @@ class OpenCodeClient:
         except Exception:
             pass
 
+    def _resume_free_limit_result(
+        self,
+        target: str,
+        sid: str,
+        assistant: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        info = assistant or {}
+        retry_ms = 0
+        try:
+            retry_ms = int(info.get("retry_after_ms") or 0)
+        except (TypeError, ValueError):
+            retry_ms = 0
+        created_ms = 0
+        try:
+            created_ms = int(info.get("created_ms") or 0)
+        except (TypeError, ValueError):
+            created_ms = 0
+        if retry_ms > 0:
+            back_at = ((created_ms if created_ms > 0 else now_ms()) + retry_ms) / 1000.0
+        else:
+            back_at = next_utc_midnight()
+        return {
+            "ok": False,
+            "reason": "free-limit",
+            "note": "free usage limit reached",
+            "session_id": target,
+            "forked": target != sid,
+            "retry_after_ms": retry_ms,
+            "back_at": back_at,
+        }
+
     def resume_session(
         self,
         sid: str,
@@ -1016,13 +1047,7 @@ class OpenCodeClient:
                 assistant = self._assistant_result(target, start_ms)
                 if assistant:
                     if assistant.get("verdict") == "spent":
-                        result = {
-                            "ok": False,
-                            "reason": "free-limit",
-                            "note": "free usage limit reached",
-                            "session_id": target,
-                            "forked": target != sid,
-                        }
+                        result = self._resume_free_limit_result(target, sid, assistant)
                         break
                     if arrived:
                         note = ""
@@ -1051,13 +1076,7 @@ class OpenCodeClient:
                     arrived = self._user_message_arrived(target, start_ms)
                     assistant = self._assistant_result(target, start_ms)
                     if assistant and assistant.get("verdict") == "spent":
-                        result = {
-                            "ok": False,
-                            "reason": "free-limit",
-                            "note": "free usage limit reached",
-                            "session_id": target,
-                            "forked": target != sid,
-                        }
+                        result = self._resume_free_limit_result(target, sid, assistant)
                     elif arrived:
                         result = {
                             "ok": True,
@@ -1068,14 +1087,19 @@ class OpenCodeClient:
                         }
                     break
         finally:
-            self._kill_proc(proc)
+            # A delivered continue may still be generating or running a tool
+            # turn inside the CLI. Leave that CLI alive so the response can
+            # finish; only kill failed or unconfirmed runs.
+            delivered = bool(result and result.get("ok"))
+            if not delivered and proc.poll() is None:
+                self._kill_proc(proc)
 
         elapsed = round(time.time() - started, 2)
         tail = self._output_tail(out_path)
         if result is None:
             low = tail.lower()
             if "free usage limit" in low or "free-limit" in low or "freeusagelimit" in low:
-                result = {"ok": False, "reason": "free-limit", "note": "free usage limit reached", "session_id": target, "forked": target != sid}
+                result = self._resume_free_limit_result(target, sid)
             elif self._user_message_arrived(target, start_ms):
                 result = {"ok": True, "reason": "ok", "note": "continue delivered", "session_id": target, "forked": target != sid}
             else:
@@ -1166,6 +1190,7 @@ class OpenCodeClient:
         target = ""
         assistant: dict[str, Any] | None = None
         result: dict[str, Any] | None = None
+        keep_alive = False
 
         def find_target() -> str:
             try:
@@ -1188,6 +1213,7 @@ class OpenCodeClient:
                 if target:
                     assistant = self._assistant_result(target, start_ms)
                     if assistant:
+                        keep_alive = assistant.get("verdict") == "works"
                         break
                 if proc.poll() is not None:
                     time.sleep(0.8)
@@ -1197,9 +1223,13 @@ class OpenCodeClient:
                             self.app.note_transient_session(target)
                     if target:
                         assistant = self._assistant_result(target, start_ms)
+                        keep_alive = bool(assistant and assistant.get("verdict") == "works")
                     break
         finally:
-            self._kill_proc(proc)
+            # The handoff chat may still be finishing its confirmation text;
+            # let a working CLI exit on its own instead of truncating it.
+            if not keep_alive and proc.poll() is None:
+                self._kill_proc(proc)
 
         elapsed = round(time.time() - started, 2)
         tail = self._output_tail(out_path)

@@ -42,6 +42,12 @@
         <div class="pill pill-dim" id="pill-wiring">
           <span class="dot"></span><span class="pill-text">CHECKING</span>
         </div>
+        <div class="bell-wrap">
+          <button class="btn btn-icon bell-btn" id="btn-notifications" data-action="notifications" type="button" aria-label="Notifications" title="Notifications">
+            <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M6 9a6 6 0 0 1 12 0c0 5 2 6.5 2 6.5H4S6 14 6 9z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 19a2.2 2.2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          </button>
+          <span class="bell-badge hidden" id="bell-badge" aria-hidden="true">0</span>
+        </div>
         <button class="btn btn-primary" id="btn-fix" data-action="fix" type="button">
           <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4 2.5-2.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span>Fix everything</span>

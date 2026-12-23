@@ -23,11 +23,11 @@ from tests.support import (
 
 
 class FakeProc:
-    def __init__(self, code: int = 0) -> None:
+    def __init__(self, code: int | None = 0) -> None:
         self.code = code
         self.terminated = False
 
-    def poll(self) -> int:
+    def poll(self) -> int | None:
         return self.code
 
     def terminate(self) -> None:
@@ -359,10 +359,11 @@ class ProbeAndResumeTests(TempEnvTestCase):
 
     def test_resume_free_limit_is_reported(self) -> None:
         add_session(self.con, "ses_old00003", "Blocked chat", str(self.tmp), model_json(), time_created=now_ms() - 10000)
+        created_ms = now_ms()
 
         def callback(args, kwargs):
-            add_message(self.con, "ses_old00003", "user", {"text": "continue"}, time_created=now_ms())
-            add_message(self.con, "ses_old00003", "assistant", free_limit_error(600000), time_created=now_ms())
+            add_message(self.con, "ses_old00003", "user", {"text": "continue"}, time_created=created_ms)
+            add_message(self.con, "ses_old00003", "assistant", free_limit_error(600000), time_created=created_ms + 10)
 
         _, patcher = self._run_with_fake_cli(callback)
         with patcher:
@@ -370,6 +371,43 @@ class ProbeAndResumeTests(TempEnvTestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["reason"], "free-limit")
         self.assertFalse(res["forked"])
+        self.assertEqual(res["retry_after_ms"], 600000)
+        self.assertAlmostEqual(res["back_at"], (created_ms + 10 + 600000) / 1000.0, delta=0.25)
+
+    def test_resume_leaves_live_cli_running_after_delivery(self) -> None:
+        add_session(self.con, "ses_old00004", "Old chat", str(self.tmp), model_json(), time_created=now_ms() - 10000)
+        procs: list[FakeProc] = []
+
+        def fake_popen(args, **kwargs):
+            proc = FakeProc(code=None)
+            procs.append(proc)
+            add_message(self.con, "ses_old00004", "user", {"text": "continue"}, time_created=now_ms())
+            add_message(self.con, "ses_old00004", "assistant", assistant_ok("continued"), time_created=now_ms())
+            return proc
+
+        with mock.patch.object(opencode_mod.subprocess, "Popen", side_effect=fake_popen):
+            res = self.client.resume_session("ses_old00004", "opencode/demo#max", 42828, fork=False, timeout=15.0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(procs), 1)
+        self.assertFalse(procs[0].terminated, "a still-running CLI must be allowed to finish generating")
+
+    def test_resume_kills_live_cli_when_free_limit_is_reported(self) -> None:
+        add_session(self.con, "ses_old00005", "Blocked chat", str(self.tmp), model_json(), time_created=now_ms() - 10000)
+        procs: list[FakeProc] = []
+
+        def fake_popen(args, **kwargs):
+            proc = FakeProc(code=None)
+            procs.append(proc)
+            add_message(self.con, "ses_old00005", "user", {"text": "continue"}, time_created=now_ms())
+            add_message(self.con, "ses_old00005", "assistant", free_limit_error(600000), time_created=now_ms())
+            return proc
+
+        with mock.patch.object(opencode_mod.subprocess, "Popen", side_effect=fake_popen):
+            res = self.client.resume_session("ses_old00005", "opencode/demo#max", 42828, fork=False, timeout=15.0)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "free-limit")
+        self.assertEqual(len(procs), 1)
+        self.assertTrue(procs[0].terminated, "a free-limit run must be stopped")
 
 
 class ContinuationTests(TempEnvTestCase):

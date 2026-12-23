@@ -82,6 +82,73 @@ class WatcherTests(TempEnvTestCase):
             self.assertEqual(kw["source"], "log")
             self.assertTrue(kw["live"])
 
+    def test_log_poll_waits_for_complete_newline_terminated_lines(self) -> None:
+        self.log_path.write_text("old line\n", encoding="utf-8")
+        fake = RecordingWatcherApp(self.paths)
+        watcher = OpenCodeWatcher(fake)
+        watcher._initialize()
+        with open(self.log_path, "a", encoding="utf-8") as fh:
+            fh.write("ERROR provider.free-limit sessionID=ses_partial01 ")
+        watcher._poll_log()
+        self.assertEqual(fake.calls, [], "partial trailing line must wait for its newline")
+        with open(self.log_path, "a", encoding="utf-8") as fh:
+            fh.write("done\r\n")
+        watcher._poll_log()
+        self.assertEqual([c[0] for c in fake.calls], ["ses_partial01"])
+        self.assertEqual(fake.calls[0][2]["source"], "log")
+        self.assertTrue(fake.calls[0][2]["live"])
+
+    def test_db_poll_uses_rowid_so_new_chat_with_lower_seq_is_seen(self) -> None:
+        con = create_opencode_db(self.db_path)
+        self.addCleanup(con.close)
+        add_session(con, "ses_oldchat01", "Old long chat", model=model_json())
+        add_session(con, "ses_newchat01", "New chat", model=model_json())
+        # seq is per-session: the old chat owns the global maximum even though
+        # a brand-new chat starts again at tiny sequence numbers.
+        add_message(con, "ses_oldchat01", "assistant", assistant_ok("hi"), seq=31098)
+        fake = RecordingWatcherApp(self.paths)
+        watcher = OpenCodeWatcher(fake)
+        watcher._initialize()
+        self.assertEqual(fake.calls, [])
+
+        created = int(time.time() * 1000) - 1000
+        add_message(con, "ses_newchat01", "assistant", free_limit_error(120000), time_created=created, seq=4)
+        watcher._poll_db()
+        self.assertEqual([c[0] for c in fake.calls], ["ses_newchat01"])
+        sid, retry, kw = fake.calls[0]
+        self.assertEqual(retry, 120000)
+        self.assertEqual(kw["created_ms"], created)
+        self.assertEqual(kw["source"], "db")
+        self.assertTrue(kw["live"])
+
+    def test_db_poll_rescans_recent_errors_when_rowids_roll_back(self) -> None:
+        con = create_opencode_db(self.db_path)
+        add_session(con, "ses_roll00001", "Chat", model=model_json())
+        for i in range(5):
+            add_message(con, "ses_roll00001", "user", {"text": f"m{i}"}, seq=i + 1)
+        fake = RecordingWatcherApp(self.paths)
+        watcher = OpenCodeWatcher(fake)
+        watcher._initialize()
+        self.assertEqual(fake.calls, [])
+        con.close()
+
+        # Simulate a recreated/restored database whose rowids are lower than before.
+        self.db_path.unlink()
+        con2 = create_opencode_db(self.db_path)
+        self.addCleanup(con2.close)
+        add_session(con2, "ses_roll00002", "Chat", model=model_json())
+        add_message(con2, "ses_roll00002", "assistant", free_limit_error(60000), seq=1)
+        watcher._poll_db()
+        self.assertEqual([c[0] for c in fake.calls], ["ses_roll00002"])
+        self.assertEqual(fake.calls[0][2]["source"], "db-scan")
+        self.assertFalse(fake.calls[0][2]["live"])
+
+        add_message(con2, "ses_roll00002", "assistant", free_limit_error(30000), seq=2)
+        watcher._poll_db()
+        self.assertEqual(len(fake.calls), 2)
+        self.assertTrue(fake.calls[1][2]["live"])
+        self.assertEqual(fake.calls[1][2]["source"], "db")
+
 
 class AppFreeLimitTests(TempEnvTestCase):
     def setUp(self) -> None:
@@ -166,13 +233,89 @@ class AppFreeLimitTests(TempEnvTestCase):
             source="db",
             live=True,
             model="opencode/demo#max",
-            created_ms=int((now + 5000) * 1000),
+            created_ms=int((now - 5) * 1000),
         )
         rec = self.app.state.data["sessions"]["ses_handed001"]
         self.assertEqual(rec["status"], "handed_off")
         self.assertEqual(rec["handoff_to"], "ses_forknew01")
         self.assertEqual(rec["last_seen"], now - 100)
         self.assertEqual(self.app.state.data["burned"], {})
+
+    def test_new_error_for_handed_off_session_reopens_and_clears_probe(self) -> None:
+        self._add_chat("ses_handed002")
+        now = time.time()
+        self.app.state.data["current_ip"] = "203.0.113.9"
+        self.app.state.data["last_probe"] = {"ip": "203.0.113.9", "verdict": "works", "at": now - 30}
+        self.app.state.data["sessions"]["ses_handed002"] = {
+            "id": "ses_handed002",
+            "title": "Handed off",
+            "status": "handed_off",
+            "attempts": 4,
+            "handoff_attempts": 2,
+            "fork_attempts": 0,
+            "is_fork": False,
+            "fork_of": "",
+            "handoff_to": "ses_new000002",
+            "handoff_title": "Handed off · continued",
+            "handoff_context": {"message_count": 2},
+            "resolved_at": now - 60,
+            "stale": True,
+            "stale_at": now - 30,
+            "resume_free_limits": 2,
+            "last_seen": now - 120,
+            "next_attempt_at": 0.0,
+        }
+        self.app.state.save()
+        created_ms = int((now - 10) * 1000)  # after resolved_at, so genuinely new
+        self.app.on_free_limit(
+            "ses_handed002",
+            3600000,
+            source="db",
+            live=True,
+            model="opencode/demo#max",
+            created_ms=created_ms,
+        )
+        rec = self.app.state.data["sessions"]["ses_handed002"]
+        self.assertEqual(rec["status"], "blocked")
+        self.assertEqual(rec["attempts"], 0)
+        self.assertEqual(rec["handoff_attempts"], 0)
+        self.assertFalse(rec["stale"])
+        self.assertEqual(rec["stale_at"], 0.0)
+        self.assertEqual(rec["resolved_at"], 0.0)
+        self.assertEqual(rec["handoff_to"], "")
+        self.assertEqual(rec["handoff_title"], "")
+        self.assertEqual(rec["handoff_context"], {})
+        self.assertEqual(rec["resume_free_limits"], 0)
+        self.assertAlmostEqual(rec["back_at"], (created_ms + 3600000) / 1000.0, delta=0.01)
+        self.assertGreaterEqual(rec["next_attempt_at"], now)
+        self.assertEqual(self.app.state.data["last_probe"], {})
+        self.assertEqual(self.app.state.data["burned"], {})
+
+    def test_log_error_for_handed_off_session_reopens_without_clearing_other_ip_probe(self) -> None:
+        self._add_chat("ses_handed003")
+        now = time.time()
+        self.app.state.data["current_ip"] = "203.0.113.9"
+        self.app.state.data["last_probe"] = {"ip": "203.0.113.99", "verdict": "works", "at": now}
+        self.app.state.data["sessions"]["ses_handed003"] = {
+            "id": "ses_handed003",
+            "title": "Handed off",
+            "status": "handed_off",
+            "attempts": 3,
+            "handoff_attempts": 1,
+            "resolved_at": now,
+            "handoff_to": "ses_new000003",
+            "handoff_title": "Handed off · continued",
+            "last_seen": now - 5,
+            "next_attempt_at": 0.0,
+        }
+        self.app.state.save()
+        self.app.on_free_limit("ses_handed003", 0, source="log", live=True, created_ms=0)
+        rec = self.app.state.data["sessions"]["ses_handed003"]
+        self.assertEqual(rec["status"], "blocked")
+        self.assertEqual(rec["handoff_to"], "")
+        self.assertEqual(rec["attempts"], 0)
+        self.assertEqual(self.app.state.data["burned"], {})
+        self.assertEqual(self.app.state.data["last_probe"]["ip"], "203.0.113.99")
 
     def test_stale_error_for_resolved_session_is_ignored_but_new_error_reopens(self) -> None:
         self._add_chat("ses_resolved1")
@@ -287,6 +430,68 @@ class AppFreeLimitTests(TempEnvTestCase):
         self.assertEqual(rec["last_seen"], seen)
         self.assertEqual(len(self.app.events.recent(100)), events_before)
         self.assertEqual(self.app.state.data["burned"], {})
+
+    def test_resume_session_free_limit_updates_back_at_and_failure_count(self) -> None:
+        self.app.proxy.start()
+        sid = "ses_resume0001"
+        self._add_chat(sid, "Blocked chat")
+        until = time.time() + 7200
+        self.app.opencode.resume_session = lambda *a, **kw: {  # type: ignore[method-assign]
+            "ok": False,
+            "reason": "free-limit",
+            "note": "free usage limit reached",
+            "session_id": sid,
+            "forked": False,
+            "retry_after_ms": 7200000,
+            "back_at": until,
+        }
+        res = self.app.resume_session(sid)
+        self.assertFalse(res["ok"])
+        self.assertAlmostEqual(res["back_at"], until, places=3)
+        self.assertEqual(res["retry_after_ms"], 7200000)
+        rec = self.app.state.data["sessions"][sid]
+        self.assertEqual(rec["status"], "blocked")
+        self.assertEqual(rec["last_failure"], "free-limit")
+        self.assertEqual(rec["resume_free_limits"], 1)
+        self.assertAlmostEqual(rec["back_at"], until, places=3)
+        self.assertEqual(rec["retry_after_ms"], 7200000)
+        self.assertEqual(rec["attempts"], 1)
+        self.assertEqual(self.app.state.data["burned"], {})
+
+        self.app.opencode.resume_session = lambda *a, **kw: {  # type: ignore[method-assign]
+            "ok": True,
+            "reason": "ok",
+            "note": "continue delivered",
+            "session_id": sid,
+            "forked": False,
+        }
+        res = self.app.resume_session(sid)
+        self.assertTrue(res["ok"])
+        rec = self.app.state.data["sessions"][sid]
+        self.assertEqual(rec["status"], "resolved")
+        self.assertEqual(rec["resume_free_limits"], 0)
+        self.assertFalse(rec["stale"])
+        self.assertEqual(self.app.state.data["stats"]["resumes"], 1)
+
+    def test_resume_session_free_limit_without_back_at_uses_next_midnight(self) -> None:
+        self.app.proxy.start()
+        sid = "ses_resume0002"
+        self._add_chat(sid, "Blocked chat")
+        self.app.opencode.resume_session = lambda *a, **kw: {  # type: ignore[method-assign]
+            "ok": False,
+            "reason": "free-limit",
+            "note": "free usage limit reached",
+            "session_id": sid,
+            "forked": False,
+        }
+        before = time.time()
+        res = self.app.resume_session(sid)
+        self.assertFalse(res["ok"])
+        rec = self.app.state.data["sessions"][sid]
+        self.assertEqual(rec["resume_free_limits"], 1)
+        self.assertGreater(rec["back_at"], before)
+        self.assertAlmostEqual(res["back_at"], rec["back_at"], places=3)
+        self.assertEqual(res["retry_after_ms"], 0)
 
     def test_archived_session_is_not_tracked(self) -> None:
         self._add_chat("ses_arch00001", "Old", time_archived=999)
@@ -411,6 +616,7 @@ class ContinuationAppTests(TempEnvTestCase):
             "handoff_to": "",
             "handoff_title": "",
             "handoff_context": {},
+            "resume_free_limits": 0,
         }
         rec.update(overrides)
         self.app.state.data.setdefault("sessions", {})[sid] = rec
@@ -761,7 +967,7 @@ class ContinuationAppTests(TempEnvTestCase):
             "ses_oldrestart1",
             "assistant",
             free_limit_error(3600000),
-            time_created=int(now * 1000),
+            time_created=int((now - 120) * 1000),
             seq=1,
         )
 
@@ -836,6 +1042,7 @@ class ContinuationAppTests(TempEnvTestCase):
         self.assertEqual(s["handoff_to"], "")
         self.assertEqual(s["handoff_title"], "")
         self.assertEqual(s["handoff_context"], {})
+        self.assertEqual(s["resume_free_limits"], 0)
         for key in ("continuations", "handoff_attempts", "handoffs_failed", "forks"):
             self.assertEqual(snap["stats"][key], 0)
         self.assertEqual(snap["stats"]["probes"], 2)

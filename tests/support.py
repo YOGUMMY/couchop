@@ -128,6 +128,36 @@ def assistant_ok(text: str = "OK") -> dict[str, Any]:
     }
 
 
+class FakeStartupRegistry:
+    """In-memory stand-in for startup.RunRegistry (never touches the real Run key)."""
+
+    def __init__(self, *, supported: bool = True, value: str = "", fail: bool = False) -> None:
+        self.supported = bool(supported)
+        self.value = str(value or "")
+        self.fail = bool(fail)
+        self.calls: list[tuple[str, str]] = []
+
+    def read(self) -> tuple[bool, str]:
+        self.calls.append(("read", ""))
+        if self.fail:
+            return False, "Could not read the Windows startup entry."
+        return True, self.value
+
+    def write(self, command: str) -> tuple[bool, str]:
+        self.calls.append(("write", str(command)))
+        if self.fail:
+            return False, "Could not update the Windows startup entry."
+        self.value = str(command)
+        return True, ""
+
+    def delete(self) -> tuple[bool, str]:
+        self.calls.append(("delete", ""))
+        if self.fail:
+            return False, "Could not update the Windows startup entry."
+        self.value = ""
+        return True, ""
+
+
 class TempEnvTestCase(unittest.TestCase):
     """Runs each test with isolated CouchHop and OpenCode paths."""
 
@@ -159,10 +189,16 @@ class TempEnvTestCase(unittest.TestCase):
     def read_service(self) -> dict[str, Any]:
         return json.loads(self.service_json.read_text(encoding="utf-8"))
 
-    def make_app(self, *, start_proxy: bool = False):
+    def make_app(self, *, start_proxy: bool = False, startup_registry: Any = None):
         from couchhop.app import CouchHopApp
 
-        app = CouchHopApp(paths=Paths(), ui_port=free_port(), proxy_port=free_port())
+        registry = startup_registry if startup_registry is not None else FakeStartupRegistry()
+        app = CouchHopApp(
+            paths=Paths(),
+            ui_port=free_port(),
+            proxy_port=free_port(),
+            startup_registry=registry,
+        )
         self.addCleanup(self._stop_app, app)
         if start_proxy:
             app.proxy.start()

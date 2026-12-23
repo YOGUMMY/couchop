@@ -1,4 +1,4 @@
-"""Tests for the desktop window host, brand icon assets, and CLI defaults."""
+"""Tests for the desktop window host, tray controller, startup CLI, and brand assets."""
 from __future__ import annotations
 
 import contextlib
@@ -8,8 +8,11 @@ import os
 import struct
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,16 +20,104 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from couchhop import __version__, desktop  # noqa: E402
+from couchhop import __version__, desktop, tray  # noqa: E402
 from couchhop.__main__ import build_parser  # noqa: E402
+from tests.support import FakeStartupRegistry, TempEnvTestCase  # noqa: E402
 
 ASSETS = ROOT / "assets"
 WEB = SRC / "couchhop" / "web"
 
 
+class FakeTray:
+    def __init__(self, *, start_ok: bool = True, notify_ok: bool = True) -> None:
+        self.start_ok = start_ok
+        self.notify_ok = notify_ok
+        self.kwargs: dict[str, object] = {}
+        self.started = 0
+        self.stopped = 0
+        self.notifications: list[tuple[str, str, str]] = []
+        self.alive = False
+
+    def start(self) -> bool:
+        self.started += 1
+        if self.start_ok:
+            self.alive = True
+        return self.start_ok
+
+    def stop(self) -> None:
+        self.stopped += 1
+        self.alive = False
+
+    def notify(self, title: str, message: str, tone: str = "info") -> bool:
+        self.notifications.append((title, message, tone))
+        return self.notify_ok
+
+
+class FakeWindow:
+    def __init__(self) -> None:
+        self.hidden = 0
+        self.shown = 0
+        self.restored = 0
+        self.destroyed = 0
+        self.closed = 0
+        self.js: list[str] = []
+
+    def hide(self) -> None:
+        self.hidden += 1
+
+    def show(self) -> None:
+        self.shown += 1
+
+    def restore(self) -> None:
+        self.restored += 1
+
+    def destroy(self) -> None:
+        self.destroyed += 1
+
+    def close(self) -> None:
+        self.closed += 1
+
+    def evaluate_js(self, code: str) -> None:
+        self.js.append(code)
+
+
+class FakeSettings(dict):
+    def get(self, key, default=None):  # type: ignore[override]
+        return super().get(key, default)
+
+
+class FakeApp:
+    def __init__(self, **settings: object) -> None:
+        base = {"run_in_background": True, "start_on_login": True, "notifications_enabled": True}
+        base.update(settings)
+        self.settings = FakeSettings(base)
+        self.notifier = None
+        self.shutdown = False
+        self._event = threading.Event()
+
+    def set_notifier(self, fn) -> None:
+        self.notifier = fn
+
+    def request_shutdown(self) -> None:
+        self.shutdown = True
+        self._event.set()
+
+    def wait_for_shutdown(self, timeout=None) -> bool:
+        return self._event.wait(timeout)
+
+
+def wait_until(predicate, timeout: float = 2.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
 class DesktopTests(unittest.TestCase):
-    def test_version_is_2_3_1(self) -> None:
-        self.assertEqual(__version__, "2.3.1")
+    def test_version_is_2_3_2(self) -> None:
+        self.assertEqual(__version__, "2.3.2")
 
     def test_brand_assets_exist_and_match_web_bundle(self) -> None:
         for name in (
@@ -59,6 +150,43 @@ class DesktopTests(unittest.TestCase):
         self.assertIn('data-action="open-link"', html)
         self.assertIn('data-target="github"', html)
         self.assertNotIn("feather", html.lower())
+
+    def test_ui_has_notifications_bell_and_background_settings(self) -> None:
+        html = (WEB / "index.html").read_text(encoding="utf-8")
+        js = (WEB / "app.js").read_text(encoding="utf-8")
+        css = (WEB / "app.css").read_text(encoding="utf-8")
+
+        self.assertIn('id="btn-notifications"', html)
+        self.assertIn('data-action="notifications"', html)
+        self.assertIn('id="bell-badge"', html)
+        self.assertIn('class="bell-wrap"', html)
+        for marker in (
+            "notify-modal-body",
+            '"/api/notifications/read"',
+            '"/api/notifications/clear"',
+            "openNotificationsModal",
+            "renderNotificationsModal",
+            "syncBell",
+            "syncNotifications",
+            "markNotificationsRead",
+            "clearNotifications",
+            "window.couchhopOpenSettings",
+            "Background &amp; notifications",
+            "start_on_login",
+            "run_in_background",
+            "notifications_enabled",
+            "Desktop & startup",
+        ):
+            self.assertIn(marker, js)
+        self.assertIn(".bell-wrap", css)
+        self.assertIn(".bell-badge", css)
+        self.assertIn(".notify-item", css)
+        self.assertIn(".notify-chip", css)
+        self.assertIn(".setting-status", css)
+        self.assertIn("--muted: #c6c3b8", css)
+        # Keep the UI asset local-only: no external resources in the shell.
+        self.assertNotIn("http://", html.replace("http://www.w3.org", ""))
+        self.assertNotIn("https://", html)
 
     def test_app_icon_env_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -99,18 +227,31 @@ class DesktopTests(unittest.TestCase):
         with mock.patch.object(desktop, "_run_webview", return_value=False), mock.patch.object(
             desktop, "_run_app_browser", return_value=True
         ) as browser_mock:
-            desktop.run_desktop_window("http://127.0.0.1:42817/", profile_dir=Path("profile"))
+            controller = desktop.DesktopController(mode="webview", hidden_start=True)
+            desktop.run_desktop_window(
+                "http://127.0.0.1:42817/",
+                profile_dir=Path("profile"),
+                hidden=True,
+                controller=controller,
+            )
         browser_mock.assert_called_once()
+        self.assertIs(browser_mock.call_args.kwargs["controller"], controller)
+        self.assertTrue(browser_mock.call_args.kwargs["hidden"])
+        self.assertEqual(browser_mock.call_args.kwargs["profile_dir"], Path("profile"))
 
-        with mock.patch.object(desktop, "_run_webview", return_value=False), mock.patch.object(
+        with mock.patch.object(desktop, "_run_webview", return_value=False) as webview_mock, mock.patch.object(
             desktop, "_run_app_browser", return_value=False
         ):
             with self.assertRaises(RuntimeError):
                 desktop.run_desktop_window("http://127.0.0.1:42817/")
+        self.assertTrue(webview_mock.call_args.kwargs["hidden"] is False)
+        self.assertIsNone(webview_mock.call_args.kwargs["controller"])
 
     def test_cli_defaults_to_window_and_accepts_headless_aliases(self) -> None:
         parser = build_parser()
         self.assertFalse(parser.parse_args([]).headless)
+        self.assertFalse(parser.parse_args([]).background)
+        self.assertTrue(parser.parse_args(["--background"]).background)
         for flag in ("--headless", "--no-window", "--no-browser"):
             self.assertTrue(parser.parse_args([flag]).headless)
         args = parser.parse_args(["--ui-port", "50000", "--proxy-port", "50001"])
@@ -150,6 +291,489 @@ class DesktopTests(unittest.TestCase):
                 rc = entry.main(["--headless"])
         self.assertEqual(rc, 0)
         webview_mock.assert_not_called()
+
+    def test_main_background_attach_to_existing_backend_is_silent_noop(self) -> None:
+        from couchhop import __main__ as entry
+
+        with mock.patch.object(entry, "_port_free", return_value=False), mock.patch.object(
+            entry, "_existing_couchhop", return_value={"app": "CouchHop"}
+        ), mock.patch.object(entry, "run_desktop_window") as webview_mock, contextlib.redirect_stdout(io.StringIO()):
+            rc = entry.main(["--background"])
+        self.assertEqual(rc, 0)
+        webview_mock.assert_not_called()
+
+    def test_main_version_flag_prints_version_without_starting(self) -> None:
+        from couchhop import __main__ as entry
+
+        buf = io.StringIO()
+        with mock.patch.object(entry, "CouchHopApp") as app_cls, contextlib.redirect_stdout(buf):
+            rc = entry.main(["--version"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), f"CouchHop {__version__}")
+        app_cls.assert_not_called()
+
+
+class DesktopControllerTests(unittest.TestCase):
+    def _controller(self, app: FakeApp | None = None, *, mode: str = "webview", hidden_start: bool = False, **tray_kwargs):
+        app = app or FakeApp()
+        trays: list[FakeTray] = []
+        factory_kwargs: dict[str, object] = {}
+
+        def factory(**kwargs):
+            factory_kwargs.update(kwargs)
+            tray_obj = FakeTray(**tray_kwargs)
+            tray_obj.kwargs = dict(kwargs)
+            trays.append(tray_obj)
+            return tray_obj
+
+        controller = desktop.DesktopController(
+            app,
+            tray_factory=factory,
+            icon=Path("icon.ico"),
+            mode=mode,
+            hidden_start=hidden_start,
+        )
+        return controller, app, trays, factory_kwargs
+
+    def test_headless_status_is_static(self) -> None:
+        controller, _app, _trays, _kwargs = self._controller(mode="headless")
+        self.assertEqual(
+            controller.status(),
+            {"mode": "headless", "tray": False, "window": False, "background": False, "quitting": False},
+        )
+        self.assertTrue(controller.start_tray())  # factory still works, status stays headless
+        self.assertEqual(controller.status()["mode"], "headless")
+        self.assertFalse(controller.status()["tray"])
+
+    def test_start_tray_registers_notifier_and_status(self) -> None:
+        controller, app, trays, kwargs = self._controller()
+        self.assertEqual(controller.status()["tray"], False)
+        self.assertTrue(controller.start_tray())
+        self.assertEqual(len(trays), 1)
+        t = trays[0]
+        self.assertEqual((t.started, t.alive), (1, True))
+        self.assertEqual(kwargs["icon_path"], Path("icon.ico"))
+        for name in ("on_open", "on_settings", "on_quit"):
+            self.assertTrue(callable(kwargs[name]))
+        self.assertEqual(app.notifier, t.notify)
+        status = controller.status()
+        self.assertEqual(status, {"mode": "webview", "tray": True, "window": False, "background": True, "quitting": False})
+        # Calling again reuses the live tray.
+        self.assertTrue(controller.start_tray())
+        self.assertEqual(len(trays), 1)
+        self.assertEqual(t.started, 1)
+
+        controller.stop_tray()
+        self.assertEqual((t.stopped, t.alive), (1, False))
+        self.assertIsNone(app.notifier)
+        self.assertFalse(controller.status()["tray"])
+        self.assertFalse(controller.tray_alive)
+
+    def test_tray_start_failure_is_reported(self) -> None:
+        controller, app, trays, _kwargs = self._controller(start_ok=False)
+        self.assertFalse(controller.start_tray())
+        self.assertEqual(len(trays), 1)
+        self.assertEqual(trays[0].stopped, 1)
+        self.assertIsNone(app.notifier)
+        self.assertFalse(controller.tray_alive)
+
+        class BoomTray:
+            def start(self):
+                raise RuntimeError("boom")
+
+            def stop(self):
+                raise RuntimeError("stop boom")
+
+        def boom_factory(**kwargs):
+            return BoomTray()
+
+        controller2 = desktop.DesktopController(app, tray_factory=boom_factory)
+        self.assertFalse(controller2.start_tray())
+        self.assertFalse(controller2.tray_alive)
+
+    def test_hidden_start_and_show_and_close_to_tray(self) -> None:
+        controller, app, trays, kwargs = self._controller(hidden_start=True)
+        self.assertTrue(controller.hidden)
+        self.assertTrue(controller.start_tray())
+        window = FakeWindow()
+        controller.attach_window(window, visible=True)
+        self.assertFalse(controller.hidden)
+        status = controller.status()
+        self.assertEqual((status["tray"], status["window"], status["background"]), (True, True, False))
+
+        # Closing the window hides it to the tray when background is enabled.
+        self.assertFalse(controller.on_closing())
+        self.assertTrue(wait_until(lambda: window.hidden == 1))
+        self.assertTrue(controller.hidden)
+        status = controller.status()
+        self.assertEqual((status["window"], status["background"]), (False, True))
+        self.assertIsNone(controller.consume_reopen())
+
+        # Tray "Open" shows the window again.
+        open_cb = kwargs["on_open"]
+        open_cb()
+        self.assertTrue(wait_until(lambda: window.shown == 1 and window.restored >= 1))
+        self.assertFalse(controller.hidden)
+        status = controller.status()
+        self.assertEqual((status["window"], status["background"]), (True, False))
+
+        # Tray "Settings" shows and asks the UI to open the settings modal.
+        controller.on_closing()
+        self.assertTrue(wait_until(lambda: window.hidden == 2))
+        settings_cb = kwargs["on_settings"]
+        settings_cb()
+        self.assertTrue(wait_until(lambda: window.shown == 2 and bool(window.js)))
+        self.assertIn("window.couchhopOpenSettings", window.js[-1])
+
+        # Tray "Quit" requests application shutdown and clears background state.
+        quit_cb = kwargs["on_quit"]
+        quit_cb()
+        self.assertTrue(wait_until(lambda: app.shutdown))
+        self.assertTrue(controller.quitting)
+        self.assertFalse(controller.status()["background"])
+        self.assertEqual(trays[0].alive, True)
+
+    def test_closing_without_background_lets_window_close(self) -> None:
+        controller, app, _trays, _kwargs = self._controller()
+        self.assertTrue(controller.start_tray())
+        window = FakeWindow()
+        controller.attach_window(window, visible=True)
+        app.settings["run_in_background"] = False
+        self.assertTrue(controller.on_closing())
+        self.assertEqual(window.hidden, 0)
+        self.assertFalse(controller.hidden)
+        status = controller.status()
+        self.assertEqual((status["window"], status["background"]), (False, False))
+
+        # Without a tray, background mode still lets the close happen.
+        controller2, app2, trays2, _kwargs2 = self._controller()
+        controller2.attach_window(FakeWindow(), visible=True)
+        self.assertTrue(controller2.on_closing())
+        self.assertEqual(controller2.status()["window"], False)
+
+    def test_on_closing_when_quitting_lets_window_close(self) -> None:
+        controller, _app, _trays, _kwargs = self._controller()
+        controller.start_tray()
+        window = FakeWindow()
+        controller.attach_window(window, visible=True)
+        controller.request_quit()
+        self.assertTrue(controller.quitting)
+        self.assertTrue(controller.on_closing())
+        self.assertEqual(window.hidden, 0)
+        self.assertEqual(controller.status()["window"], False)
+
+    def test_show_when_visible_restores_without_changing_state(self) -> None:
+        controller, _app, _trays, _kwargs = self._controller()
+        controller.start_tray()
+        window = FakeWindow()
+        controller.attach_window(window, visible=True)
+        controller.show()
+        self.assertEqual(window.restored, 1)
+        self.assertEqual((window.shown, window.hidden), (0, 0))
+        self.assertTrue(controller.status()["window"])
+
+        # Hidden but alive window is shown + restored.
+        controller2, _app2, _trays2, _kwargs2 = self._controller()
+        controller2.start_tray()
+        window2 = FakeWindow()
+        controller2.attach_window(window2, visible=True)
+        self.assertFalse(controller2.on_closing())
+        self.assertTrue(wait_until(lambda: window2.hidden == 1))
+        controller2.show()
+        self.assertEqual((window2.shown, window2.restored), (1, 1))
+        self.assertTrue(controller2.status()["window"])
+
+        # show() on a closed (not alive) window is a safe no-op.
+        controller2.mark_window_closed()
+        controller2.show()
+        self.assertFalse(controller2.status()["window"])
+
+    def test_close_window_and_request_quit(self) -> None:
+        controller, app, _trays, _kwargs = self._controller()
+        window = FakeWindow()
+        controller.attach_window(window, visible=True)
+        controller.close_window()
+        self.assertEqual(window.destroyed, 1)
+        self.assertTrue(controller.quitting)
+        self.assertEqual(controller.status()["window"], False)
+        self.assertFalse(app.shutdown)
+
+        controller2, app2, _trays2, _kwargs2 = self._controller()
+        controller2.request_quit()
+        self.assertTrue(controller2.quitting)
+        self.assertTrue(app2.shutdown)
+
+    def test_browser_mode_reopen_flow(self) -> None:
+        app = FakeApp()
+        controller = desktop.DesktopController(app, mode="browser")
+        self.assertEqual(controller.status()["mode"], "browser")
+        launched: list[str] = []
+        window = FakeWindow()
+        controller.set_browser("http://127.0.0.1:42817/", launcher=launched.append)
+        controller.attach_window(window, visible=True)
+
+        controller.open_settings()
+        self.assertEqual(window.closed, 1)
+        self.assertEqual(launched, [])
+        self.assertEqual(controller.consume_reopen(), "#settings")
+        self.assertIsNone(controller.consume_reopen())
+
+        # Hidden browser window: "open" queues a plain reopen.
+        controller.mark_window_hidden()
+        self.assertTrue(controller.hidden)
+        self.assertFalse(controller.status()["window"])
+        controller.show()
+        self.assertEqual(controller.consume_reopen(), "")
+
+        # Settings requested while the browser window is gone just queues "#settings".
+        controller.open_settings()
+        self.assertEqual(controller.consume_reopen(), "#settings")
+
+        # show() on an already-visible browser window is a no-op.
+        window2 = FakeWindow()
+        controller.attach_window(window2, visible=True)
+        controller.show()
+        self.assertEqual((window2.restored, window2.shown), (0, 0))
+        self.assertIsNone(controller.consume_reopen())
+
+
+class AppDesktopWiringTests(TempEnvTestCase):
+    def test_app_snapshot_reports_controller_desktop_status(self) -> None:
+        app = self.make_app(startup_registry=FakeStartupRegistry())
+        self.assertEqual(
+            app.desktop_status(),
+            {"mode": "headless", "tray": False, "window": False, "background": False, "quitting": False},
+        )
+        tray_obj = FakeTray()
+        controller = desktop.DesktopController(
+            app,
+            tray_factory=lambda **kwargs: tray_obj,
+            mode="webview",
+        )
+        self.assertTrue(controller.start_tray())
+        app.set_desktop(controller)
+        snap = app.snapshot()
+        self.assertEqual(snap["app"]["desktop"], controller.status())
+        self.assertEqual(snap["app"]["desktop"]["mode"], "webview")
+        self.assertTrue(snap["app"]["desktop"]["tray"])
+
+        class Broken:
+            def status(self):
+                raise RuntimeError("boom")
+
+        app.set_desktop(Broken(), mode="browser")
+        self.assertEqual(
+            app.desktop_status(),
+            {"mode": "browser", "tray": False, "window": False, "background": False, "quitting": False},
+        )
+
+    def test_app_notifier_reaches_tray_on_free_limit(self) -> None:
+        app = self.make_app(startup_registry=FakeStartupRegistry())
+        tray_obj = FakeTray()
+        controller = desktop.DesktopController(app, tray_factory=lambda **kwargs: tray_obj, mode="webview")
+        self.assertTrue(controller.start_tray())
+        app.set_desktop(controller)
+        app.events.emit("warn", "opencode", "Free limit hit in “Chat A” (back around 12:00).")
+        self.assertEqual(
+            tray_obj.notifications,
+            [("Free limit detected", "Free limit hit in “Chat A” (back around 12:00).", "warn")],
+        )
+        snap = app.snapshot()["notifications"]
+        self.assertTrue(snap["native"])
+        self.assertTrue(snap["items"][0]["native"])
+        controller.stop_tray()
+        self.assertFalse(app.snapshot()["notifications"]["native"])
+
+
+class MainStartupAndBackgroundTests(unittest.TestCase):
+    def _run_main(self, argv: list[str], *, settings: dict | None = None, sync_result: tuple[bool, str] = (True, "")):
+        from couchhop import __main__ as entry
+
+        events: list[tuple[str, str, str]] = []
+        instances: dict[str, object] = {}
+
+        class FakeCliApp:
+            def __init__(self, paths=None, ui_port=None, proxy_port=None, startup_registry=None) -> None:
+                self.paths = paths
+                self.ui_port = ui_port
+                self.proxy_port = proxy_port or 51001
+                base = {"run_in_background": True, "start_on_login": True}
+                base.update(settings or {})
+                self.settings = FakeSettings(base)
+                self.startup_registry = startup_registry or object()
+                self.proxy = SimpleNamespace(port=self.proxy_port)
+                self.started = False
+                self.stopped = False
+                events_owner = self
+
+                class _Events:
+                    def emit(self, level, kind, message, **data):
+                        events.append((level, kind, message))
+
+                self.events = _Events()
+                instances["app"] = self
+
+            def set_desktop(self, controller, mode=None) -> None:
+                self.desktop = controller
+
+            def start(self) -> None:
+                self.started = True
+
+            def stop(self) -> None:
+                self.stopped = True
+
+            def wait_for_shutdown(self, timeout=None) -> bool:
+                return False
+
+        class FakeController:
+            def __init__(self, app=None, icon=None, **kwargs) -> None:
+                self.app = app
+                self.icon = icon
+                self.mode = "webview"
+                self.hidden_start = False
+                self.tray_alive = False
+                self.started_tray = 0
+                self.stopped_tray = 0
+                instances["controller"] = self
+
+            def start_tray(self) -> bool:
+                self.started_tray += 1
+                self.tray_alive = True
+                return True
+
+            def stop_tray(self) -> None:
+                self.stopped_tray += 1
+                self.tray_alive = False
+
+        class FakeServer:
+            def __init__(self, app, host="127.0.0.1", port=0, **kwargs) -> None:
+                self.app = app
+                self.port = port
+                self.url = f"http://{host}:{port}/"
+                self.started = False
+                self.stopped = False
+                instances["server"] = self
+
+            def start(self) -> None:
+                self.started = True
+
+            def stop(self) -> None:
+                self.stopped = True
+
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(entry, "_port_free", return_value=True), mock.patch.object(
+                entry, "Paths", return_value=SimpleNamespace(data_dir=lambda: Path(tmp))
+            ), mock.patch.object(entry, "CouchHopApp", FakeCliApp), mock.patch.object(
+                entry, "DesktopController", FakeController
+            ), mock.patch.object(entry, "WebServer", FakeServer), mock.patch.object(
+                entry, "run_desktop_window"
+            ) as run_mock, mock.patch.object(entry.startup, "sync", return_value=sync_result) as sync_mock, mock.patch.object(
+                entry, "app_icon", return_value=Path("icon.ico")
+            ):
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = entry.main(argv)
+                result = {
+                    "rc": rc,
+                    "out": out.getvalue(),
+                    "err": err.getvalue(),
+                    "run_args": run_mock.call_args.args if run_mock.called else None,
+                    "run_kwargs": run_mock.call_args.kwargs if run_mock.called else None,
+                    "run_called": run_mock.called,
+                    "sync_mock": sync_mock,
+                    "app": instances.get("app"),
+                    "controller": instances.get("controller"),
+                    "server": instances.get("server"),
+                    "events": events,
+                }
+        return result
+
+    def test_background_login_start_hides_window_and_syncs_startup(self) -> None:
+        res = self._run_main(["--background", "--ui-port", "51000", "--proxy-port", "51001"])
+        self.assertEqual(res["rc"], 0)
+        self.assertTrue(res["run_called"])
+        self.assertEqual(res["run_args"][0], "http://127.0.0.1:51000/")
+        self.assertTrue(res["run_kwargs"]["hidden"])
+        controller = res["controller"]
+        self.assertTrue(res["run_kwargs"]["controller"] is controller)
+        self.assertTrue(controller.hidden_start)
+        self.assertIn("Running in the background", res["out"])
+        self.assertIn("http://127.0.0.1:51000/", res["out"])
+        self.assertNotIn("Press Ctrl+C", res["out"])
+
+        sync_mock = res["sync_mock"]
+        sync_mock.assert_called_once()
+        self.assertEqual(sync_mock.call_args.args[0], True)
+        self.assertIs(sync_mock.call_args.kwargs["registry"], res["app"].startup_registry)
+        self.assertTrue(res["app"].started)
+        self.assertTrue(res["app"].stopped)
+        self.assertTrue(res["controller"].stopped_tray)
+        self.assertTrue(res["server"].stopped)
+
+    def test_background_flag_stays_visible_when_background_disabled(self) -> None:
+        res = self._run_main(["--background"], settings={"run_in_background": False})
+        self.assertEqual(res["rc"], 0)
+        self.assertTrue(res["run_called"])
+        self.assertFalse(res["run_kwargs"]["hidden"])
+        self.assertFalse(res["controller"].hidden_start)
+        self.assertNotIn("Running in the background", res["out"])
+
+    def test_startup_sync_failure_emits_warning_event(self) -> None:
+        res = self._run_main(
+            ["--background"],
+            sync_result=(False, "Could not update the Windows startup entry."),
+        )
+        self.assertEqual(res["rc"], 0)
+        warned = [e for e in res["events"] if e[0] == "warn" and e[1] == "app"]
+        self.assertTrue(any(e[2].startswith("Startup launch could not be updated.") for e in warned))
+        for level, kind, message in res["events"]:
+            self.assertNotIn("C:\\", message)
+            self.assertNotIn("Users", message)
+
+    def test_startup_sync_skipped_with_home_override(self) -> None:
+        res = self._run_main(["--home", "C:/fake-home"], settings={"run_in_background": True})
+        self.assertEqual(res["rc"], 0)
+        res["sync_mock"].assert_not_called()
+        self.assertFalse(res["run_kwargs"]["hidden"])
+        self.assertFalse(res["controller"].hidden_start)
+
+
+class TrayQueueTests(unittest.TestCase):
+    def test_tone_flags(self) -> None:
+        self.assertEqual(tray._tone_flag("info"), tray.NIIF_INFO)
+        self.assertEqual(tray._tone_flag("ok"), tray.NIIF_INFO)
+        self.assertEqual(tray._tone_flag("warn"), tray.NIIF_WARNING)
+        self.assertEqual(tray._tone_flag("error"), tray.NIIF_ERROR)
+        self.assertEqual(tray._tone_flag(""), tray.NIIF_INFO)
+        self.assertEqual(tray._tone_flag("bogus"), tray.NIIF_INFO)
+
+    def test_balloon_queue_enforces_cooldown(self) -> None:
+        now = [10.0]
+        queue = tray.BalloonQueue(cooldown=3.0, clock=lambda: now[0])
+        self.assertEqual(queue.next_due(), (None, None))
+        self.assertEqual(queue.push("a"), 1)
+        self.assertEqual(queue.push("b"), 2)
+        self.assertEqual(queue.pending, 2)
+        self.assertEqual(queue.next_due(), ("a", 0.0))
+        self.assertEqual(queue.pending, 1)
+        item, wait = queue.next_due()
+        self.assertIsNone(item)
+        self.assertAlmostEqual(wait, 3.0)
+        now[0] += 2.0
+        item, wait = queue.next_due()
+        self.assertIsNone(item)
+        self.assertAlmostEqual(wait, 1.0)
+        now[0] += 1.0
+        self.assertEqual(queue.next_due(), ("b", 0.0))
+        self.assertEqual(queue.next_due(), (None, None))
+        self.assertEqual(queue.pending, 0)
+
+    def test_balloon_queue_handles_zero_or_invalid_cooldown(self) -> None:
+        for cooldown in (0, -5, "nope", None):
+            queue = tray.BalloonQueue(cooldown=cooldown)  # type: ignore[arg-type]
+            self.assertEqual(queue.cooldown, 0.0)
+            queue.push("x")
+            self.assertEqual(queue.next_due(), ("x", 0.0))
 
 
 if __name__ == "__main__":

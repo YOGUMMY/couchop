@@ -6,7 +6,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .util import format_datetime, redact_text
 
@@ -20,7 +20,24 @@ class EventBus:
         self._events: deque[dict[str, Any]] = deque(maxlen=max_items)
         self._next_id = 1
         self._last_emit = 0.0
+        self._subscribers: list[Callable[[dict[str, Any]], Any]] = []
         self.log_file.parent.mkdir(parents=True, exist_ok=True)
+
+    def subscribe(self, callback: Callable[[dict[str, Any]], Any]) -> Callable[[], None]:
+        """Register a callback for every new event and return an unsubscribe function."""
+        if not callable(callback):
+            raise TypeError("callback must be callable")
+        with self._lock:
+            self._subscribers.append(callback)
+
+        def _unsubscribe() -> None:
+            with self._lock:
+                try:
+                    self._subscribers.remove(callback)
+                except ValueError:
+                    pass
+
+        return _unsubscribe
 
     def _rotate_if_needed(self) -> None:
         try:
@@ -61,7 +78,15 @@ class EventBus:
                     fh.write(line)
             except OSError:
                 pass
-            return event
+            subscribers = list(self._subscribers)
+        # Notify subscribers after releasing the lock so a slow or noisy
+        # listener can never block event emission or deadlock other threads.
+        for callback in subscribers:
+            try:
+                callback(dict(event))
+            except Exception:
+                pass
+        return event
 
     def recent(self, limit: int = 120, after: int = 0) -> list[dict[str, Any]]:
         with self._lock:

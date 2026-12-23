@@ -232,6 +232,38 @@ class ServerTests(TempEnvTestCase):
         self.assertFalse(data["ok"])
         self.assertEqual(self.app.settings.get("custom_proxy"), "")
 
+    def test_notification_endpoints_mark_read_and_clear(self) -> None:
+        self.app.events.emit("warn", "opencode", "Free limit hit in “Chat A” (back around 12:00).")
+        self.app.events.emit("ok", "probe", "Fresh probe answered — this egress has free quota.")
+        ids = [item["id"] for item in self.app.notifications.snapshot()["items"]]
+        self.assertEqual(len(ids), 2)
+
+        # Cross-origin POSTs must not mutate notifications.
+        status, _, data, _ = self._json(
+            "POST", "/api/notifications/read", {"all": True}, origin="http://evil.example"
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(self.app.notifications.snapshot()["unread"], 2)
+
+        status, _, data, _ = self._json("POST", "/api/notifications/read", {"ids": [ids[0]]}, origin=self.origin)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["count"], 1)
+        self.assertEqual(data["notifications"]["unread"], 1)
+
+        status, _, data, _ = self._json("POST", "/api/notifications/read", {"all": True}, origin=self.origin)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["count"], 1)
+        self.assertEqual(data["notifications"]["unread"], 0)
+
+        status, _, data, _ = self._json("POST", "/api/notifications/clear", {}, origin=self.origin)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["count"], 2)
+        self.assertEqual(data["notifications"]["total"], 0)
+        self.assertEqual(data["notifications"]["items"], [])
+
     def test_session_endpoints_validate_input(self) -> None:
         status, _, data, _ = self._json("POST", "/api/resume", {"session_id": ""}, origin=self.origin)
         self.assertEqual(status, 200)
