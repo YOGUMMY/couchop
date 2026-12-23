@@ -116,8 +116,8 @@ def wait_until(predicate, timeout: float = 2.0) -> bool:
 
 
 class DesktopTests(unittest.TestCase):
-    def test_version_is_2_3_2(self) -> None:
-        self.assertEqual(__version__, "2.3.2")
+    def test_version_is_2_4_0(self) -> None:
+        self.assertEqual(__version__, "2.4.0")
 
     def test_brand_assets_exist_and_match_web_bundle(self) -> None:
         for name in (
@@ -183,7 +183,22 @@ class DesktopTests(unittest.TestCase):
         self.assertIn(".notify-item", css)
         self.assertIn(".notify-chip", css)
         self.assertIn(".setting-status", css)
-        self.assertIn("--muted: #c6c3b8", css)
+        self.assertIn("--muted: #c8bfe0", css)
+        self.assertIn("--bg: #110d19", css)
+        # Minimal two-view layout: simple overview by default, advanced on demand.
+        self.assertIn('data-view="simple"', html)
+        self.assertIn('id="overview-panel"', html)
+        self.assertIn('data-action="set-view"', html)
+        self.assertIn('data-view="advanced"', html)
+        self.assertIn('id="advanced-view"', html)
+        self.assertIn("couchhop.view.v1", js)
+        self.assertIn("applyView", js)
+        self.assertIn("renderOverview", js)
+        self.assertIn('body[data-view="simple"] .advanced-view', css)
+        # The former bright amber brand color must not remain in the UI bundle.
+        for blob in (html, js, css):
+            self.assertNotIn("#f2b318", blob.lower())
+        self.assertNotIn("#f2b318", (WEB / "favicon.svg").read_text(encoding="utf-8").lower())
         # Keep the UI asset local-only: no external resources in the shell.
         self.assertNotIn("http://", html.replace("http://www.w3.org", ""))
         self.assertNotIn("https://", html)

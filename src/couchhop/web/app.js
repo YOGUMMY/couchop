@@ -14,8 +14,10 @@
     serverBusy: false,
     shuttingDown: false,
     authBlocked: false,
+    view: "simple",
   };
   const modal = { kind: "", onConfirm: null };
+  const VIEW_STORAGE_KEY = "couchhop.view.v1";
 
   const BASE_TITLE = "CouchHop — OpenCode Control Center";
   const NOTIFY_FILTERS = [
@@ -36,6 +38,31 @@
     filter: "all",
   };
   let pendingSettings = location.hash === "#settings";
+
+  function readSavedView() {
+    try {
+      return localStorage.getItem(VIEW_STORAGE_KEY) === "advanced" ? "advanced" : "simple";
+    } catch (_err) {
+      return "simple";
+    }
+  }
+
+  function applyView(view, opts = {}) {
+    const next = view === "advanced" ? "advanced" : "simple";
+    state.view = next;
+    if (document.body) document.body.dataset.view = next;
+    document.querySelectorAll('[data-action="set-view"]').forEach((btn) => {
+      const active = btn.dataset.view === next;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    if (opts.persist) {
+      try { localStorage.setItem(VIEW_STORAGE_KEY, next); } catch (_err) { /* ignore */ }
+    }
+    if (opts.scroll) {
+      try { window.scrollTo({ top: 0, behavior: "smooth" }); } catch (_err) { /* ignore */ }
+    }
+  }
 
   /* ------------------------------------------------------------------ icons */
   const ICONS = {
@@ -322,6 +349,11 @@
     return { warp: "WARP", tor: "Tor", custom: "Custom", direct: "Direct" }[id] || id;
   }
 
+  function titleCase(text) {
+    const s = String(text || "").trim().toLowerCase();
+    return s ? s.charAt(0).toUpperCase() + s.slice(1) : "";
+  }
+
   function laneIcon(id) {
     return { warp: "shield", tor: "layers", custom: "link", direct: "arrowRight" }[id] || "globe";
   }
@@ -410,6 +442,10 @@
 
   /* ------------------------------------------------------------------ render */
   function showPanels() {
+    $("#overview-panel")?.classList.remove("hidden");
+    $("#overview-actions")?.classList.remove("hidden");
+    $("#overview-extra")?.classList.remove("hidden");
+    $("#overview-hint")?.classList.remove("hidden");
     $("#guard-panel")?.classList.remove("hidden");
     $("#stats-grid")?.classList.remove("hidden");
     $(".main-grid")?.classList.remove("hidden");
@@ -427,6 +463,7 @@
     });
     renderTopbar(data);
     syncNotifications(data);
+    renderOverview(data);
     renderProtection(data);
     renderGuard(data);
     renderStats(data);
@@ -439,6 +476,222 @@
       if (scrolls[key] !== undefined) el.scrollTop = scrolls[key];
     });
     maybeOpenPendingSettings();
+  }
+
+  function renderOverview(data) {
+    const hero = $("#overview-hero");
+    const actions = $("#overview-actions");
+    const controls = $("#overview-controls");
+    const recent = $("#overview-recent");
+    if (!hero) return;
+
+    const on = Boolean(data.app.protection);
+    const wiring = data.opencode?.wiring || {};
+    const wired = Boolean(wiring.wired_to_couchhop);
+    const foreign = Boolean(wiring.foreign_proxy);
+    const egress = data.egress || {};
+    const active = egress.active || "";
+    const lane = egress.label || laneShort(active) || "No lane";
+    const ip = egress.ip || "";
+    const info = egress.ip_info || {};
+    const settings = data.app.settings || {};
+    const g = data.guard || {};
+    const gi = guardInfo(g);
+    const blocked = Number(data.stats?.blocked_count) || 0;
+    const resolved = Number(data.stats?.resolved_count) || 0;
+    const tracked = Number(data.stats?.active_sessions) || 0;
+    const proxyRunning = Boolean(data.proxy?.running);
+    const proxyPort = data.proxy?.port || data.app.proxy_port || "";
+    const busy = guardBusy(data) || Boolean(data.busy);
+    const laneAvailable = Boolean(egress.lanes?.[active]?.available);
+
+    let tone = "ok";
+    let title = "You’re protected";
+    let sub = `OpenCode is routed through ${lane} and auto-recovery is watching for free limits.`;
+    if (!state.connected) {
+      tone = "warn";
+      title = "Reconnecting to CouchHop";
+      sub = "Showing the last known state while CouchHop retries the local connection.";
+    } else if (!on) {
+      tone = "idle";
+      title = "Protection is paused";
+      sub = foreign
+        ? "OpenCode is using another proxy right now. Turn protection on to route it through CouchHop."
+        : "OpenCode is on its normal connection. Turn protection on to use a fresh egress and automatic limit recovery.";
+    } else if (!wired) {
+      tone = "warn";
+      title = "OpenCode needs wiring";
+      sub = "Protection is on, but OpenCode is not routed through CouchHop yet. Run Fix everything to connect it.";
+    } else if (blocked > 0) {
+      tone = "warn";
+      title = `${blocked} blocked session${blocked === 1 ? " waiting" : "s waiting"}`;
+      sub = `CouchHop is recovering blocked chats through ${lane}. Review or continue them whenever you’re ready.`;
+    } else if (!proxyRunning || !laneAvailable) {
+      tone = "warn";
+      title = "The egress route needs a check";
+      sub = !proxyRunning
+        ? "The local proxy is not running. Run Fix everything to bring the route back."
+        : `${lane} is not ready right now. Run Fix everything or choose another lane in Advanced.`;
+    }
+
+    const statusLabel = !state.connected
+      ? "Reconnecting"
+      : on
+        ? (wired ? (blocked > 0 ? "Recovering" : "Active") : "Needs wiring")
+        : "Paused";
+    const heroIcon = tone === "ok" ? "shield" : tone === "idle" ? "power" : "alert";
+    const egressFacts = [];
+    if (ip) {
+      if (info.warp) egressFacts.push(`WARP ${info.warp}`);
+      if (info.colo) egressFacts.push(info.colo);
+      if (info.loc) egressFacts.push(info.loc);
+      egressFacts.push(egress.ip_at ? `Checked ${fmtAgo(egress.ip_at)}` : "Not checked yet");
+    } else {
+      egressFacts.push("Not checked yet");
+    }
+
+    const alerts = [];
+    if (egress.warp_leak) {
+      alerts.push(`<div class="burn-banner">${icon("alert")}<div><strong>WARP is not carrying OpenCode traffic.</strong> Cloudflare reports warp=${esc(info.warp || "off")}. Run Fix everything or Repair WARP in Advanced.</div></div>`);
+    }
+    if (egress.current_burned) {
+      const b = egress.current_burned;
+      alerts.push(`<div class="burn-banner">${icon("alert")}<div><strong>Current IP is on the burn list${b.reason ? ` (${esc(b.reason)})` : ""}.</strong> Free quota should return around ${esc(fmtClock(b.until))} (${esc(fmtUntil(b.until))}). The guard will hop when it runs.</div></div>`);
+    }
+    if (on && wired && egress.ip_at && Date.now() / 1000 - Number(egress.ip_at) > 120) {
+      alerts.push(`<div class="burn-banner">${icon("alert")}<div><strong>IP check is stale.</strong> Last verified ${esc(fmtAgo(egress.ip_at))}. Open Advanced → Protection and press Check IP.</div></div>`);
+    }
+
+    const guardLabel = titleCase(gi.label || "Idle");
+    const guardSub = !on ? "Paused with protection" : blocked ? "Recovery in progress" : titleCase(String(g.last_note || "Watching for blocked sessions"));
+    const guardTone = gi.tone === "ok" ? "ok" : gi.tone === "warn" ? "warn" : gi.tone === "bad" ? "bad" : "";
+    const wireSub = wired
+      ? `Proxy 127.0.0.1:${proxyPort} · wired`
+      : foreign
+        ? "Another proxy is configured"
+        : wiring.exists ? "Service config has no proxy" : "No service config yet";
+    const routeTone = on && wired ? "ok" : "warn";
+    const sessionsTone = blocked > 0 ? "warn" : "ok";
+
+    hero.className = `overview-hero ov-hero-${tone}`;
+    hero.innerHTML = `
+      <div class="ov-hero-main">
+        <div class="ov-hero-icon">${icon(heroIcon)}</div>
+        <div class="ov-hero-copy">
+          <div class="ov-kicker">OpenCode protection</div>
+          <h1 class="ov-hero-title">${esc(title)}</h1>
+          <p class="ov-hero-sub">${esc(sub)}</p>
+        </div>
+        <span class="ov-status ov-status-${tone}"><span class="dot"></span>${esc(statusLabel)}</span>
+      </div>
+      ${alerts.length ? `<div class="ov-alerts">${alerts.join("")}</div>` : ""}
+      <div class="ov-facts">
+        <div class="ov-fact">
+          <div class="ov-fact-k">Route</div>
+          <div class="ov-fact-v ${routeTone}">${esc(lane)}</div>
+          <div class="ov-fact-s">${esc(wireSub)}</div>
+        </div>
+        <div class="ov-fact">
+          <div class="ov-fact-k">Egress IP</div>
+          <div class="ov-fact-v mono ${ip ? "" : "empty"}">${ip ? esc(ip) : "Not checked"}</div>
+          <div class="ov-fact-s">${esc(egressFacts.join(" · "))}</div>
+        </div>
+        <div class="ov-fact">
+          <div class="ov-fact-k">Auto recovery</div>
+          <div class="ov-fact-v ${guardTone}">${esc(guardLabel)}</div>
+          <div class="ov-fact-s">${esc(guardSub)}</div>
+        </div>
+        <div class="ov-fact">
+          <div class="ov-fact-k">Sessions</div>
+          <div class="ov-fact-v ${sessionsTone}">${blocked} blocked</div>
+          <div class="ov-fact-s">${resolved} resolved · ${tracked} tracked</div>
+        </div>
+      </div>`;
+
+    if (actions) {
+      const laneRotates = active === "warp" || active === "tor";
+      const canHop = laneRotates && !busy && state.connected;
+      const hopSub = active === "warp"
+        ? "Rotate WARP and keep your chats"
+        : active === "tor"
+          ? "Get a fresh Tor exit address"
+          : "Not available on this lane";
+      const fixSub = wired
+        ? "Recheck route, wiring and guard"
+        : "Wire OpenCode and restore protection";
+      const launchSub = state.connected
+        ? (on && wired ? "Open the app, already protected" : "Open OpenCode with CouchHop ready")
+        : "Open OpenCode";
+      actions.innerHTML = `
+        <button class="ov-action ov-action-primary" id="btn-launch" type="button" data-action="launch">
+          <span class="ov-action-icon">${icon("play")}</span>
+          <span class="ov-action-copy"><span class="ov-action-title">Launch OpenCode</span><span class="ov-action-sub">${esc(launchSub)}</span></span>
+          <span class="ov-action-arrow">${icon("arrowRight")}</span>
+        </button>
+        <button class="ov-action" id="btn-hop" type="button" data-action="hop" ${canHop ? "" : "disabled"} title="${esc(canHop ? "Rotate the egress IP now" : laneRotates ? "Wait for CouchHop to finish its current task" : "This egress lane has no rotation hook")}">
+          <span class="ov-action-icon">${icon("hop")}</span>
+          <span class="ov-action-copy"><span class="ov-action-title">Hop now</span><span class="ov-action-sub">${esc(hopSub)}</span></span>
+          <span class="ov-action-arrow">${icon("arrowRight")}</span>
+        </button>
+        <button class="ov-action" id="btn-fix" type="button" data-action="fix" ${state.connected && !busy ? "" : "disabled"}>
+          <span class="ov-action-icon">${icon("wrench")}</span>
+          <span class="ov-action-copy"><span class="ov-action-title">Fix everything</span><span class="ov-action-sub">${esc(fixSub)}</span></span>
+          <span class="ov-action-arrow">${icon("arrowRight")}</span>
+        </button>`;
+    }
+
+    if (controls) {
+      controls.innerHTML = `
+        <div class="ov-card-head">
+          <div>
+            <div class="ov-card-title">Protection essentials</div>
+            <div class="ov-card-sub">The switches that matter day to day — nothing extra.</div>
+          </div>
+          <button class="btn btn-ghost btn-sm" type="button" data-action="settings">${icon("sliders")} Settings</button>
+        </div>
+        <div class="setting-row setting-row-main">
+          <div class="setting-copy">
+            <div class="setting-title">Protection<span class="setting-tag ${on ? "on" : ""}">${on ? "ON" : "OFF"}</span></div>
+            <div class="setting-desc">${esc(on ? (wired ? `Routing OpenCode through ${lane}.` : "Protection is on, but OpenCode still needs wiring.") : "Paused — OpenCode uses its normal connection.")}</div>
+          </div>
+          <button class="switch big" type="button" role="switch" aria-checked="${on}" aria-label="Toggle protection" data-action="toggle-protection"></button>
+        </div>
+        ${settingRow("auto_resume", "Auto recovery", "Retry the old chat, then continue fresh automatically.", settings.auto_resume)}
+        ${settingRow("probe_before_resume", "Probe first", "Test a throwaway probe chat before touching real chats.", settings.probe_before_resume)}
+        ${settingRow("auto_hop_idle", "Auto-hop", "Rotate WARP or Tor when the current IP is spent.", settings.auto_hop_idle)}`;
+    }
+
+    if (recent) {
+      const events = Array.isArray(data.events) ? [...data.events].reverse() : [];
+      const n = data.notifications || {};
+      const unread = Number(n.unread) || 0;
+      const slice = events.slice(0, 4);
+      const rows = slice.map((ev) => {
+        const level = ["info", "ok", "warn", "error", "debug"].includes(ev.level) ? ev.level : "info";
+        return `<div class="ov-feed-row event-${level}">
+          <span class="event-dot"></span>
+          <div class="ov-feed-msg"><span class="kind">${esc(ev.kind || "app")}</span>${esc(ev.message || "")}</div>
+          <span class="ov-feed-time">${esc(fmtTime(ev.ts))}</span>
+        </div>`;
+      }).join("");
+      recent.innerHTML = `
+        <div class="ov-card-head">
+          <div>
+            <div class="ov-card-title">Recent activity</div>
+            <div class="ov-card-sub">${events.length} event${events.length === 1 ? "" : "s"} kept locally · ${unread} unread alert${unread === 1 ? "" : "s"}</div>
+          </div>
+          <button class="btn btn-ghost btn-sm ov-alert-btn" type="button" data-action="notifications" aria-label="Open notifications">
+            ${icon("bell")}<span>Alerts</span>${unread ? `<span class="ov-unread">${unread > 99 ? "99+" : unread}</span>` : ""}
+          </button>
+        </div>
+        ${slice.length
+          ? `<div class="ov-feed">${rows}</div>`
+          : `<div class="ov-empty">${icon("activity")}<span>No activity yet. Hops, probes and recoveries will appear here as CouchHop works.</span></div>`}
+        <div class="ov-recent-foot">
+          <span class="ov-recent-note">${esc(probeSummary(data.last_probe))}</span>
+          <button class="link-inline" type="button" data-action="set-view" data-view="advanced">View all activity ${icon("arrowRight")}</button>
+        </div>`;
+    }
   }
 
   function renderTopbar(data) {
@@ -475,7 +728,7 @@
       const blocked = Number(data.stats?.blocked_count) || 0;
       const requests = Number(data.proxy?.total) || 0;
       const lane = data.egress?.label || laneShort(data.egress?.active || "");
-      const guardBeacon = gi.tone === "ok" ? "" : gi.tone === "warn" ? "amber" : gi.tone === "bad" ? "bad" : "dim";
+      const guardBeacon = gi.tone === "ok" ? "" : gi.tone === "warn" ? "warn" : gi.tone === "bad" ? "bad" : "dim";
       rail.innerHTML = `
         <div class="rail-item" title="Guard state">
           <span class="rail-k"><span class="live-beacon ${guardBeacon}"></span>Guard</span>
@@ -654,9 +907,13 @@
   }
 
   function settingRow(key, title, desc, value) {
+    const on = Boolean(value);
     return `<div class="setting-row">
-      <div class="setting-copy"><div class="setting-title">${esc(title)}</div><div class="setting-desc">${esc(desc)}</div></div>
-      <button class="switch" type="button" role="switch" aria-checked="${Boolean(value)}" aria-label="${esc(title)}" data-action="quick-setting" data-setting="${esc(key)}"></button>
+      <div class="setting-copy">
+        <div class="setting-title">${esc(title)}<span class="setting-tag ${on ? "on" : ""}">${on ? "ON" : "OFF"}</span></div>
+        <div class="setting-desc">${esc(desc)}</div>
+      </div>
+      <button class="switch" type="button" role="switch" aria-checked="${on}" aria-label="${esc(title)}" data-action="quick-setting" data-setting="${esc(key)}"></button>
     </div>`;
   }
 
@@ -1878,6 +2135,9 @@
       case "probe": runTask(doProbe); return;
       case "check-ip": runTask(doCheckIp); return;
       case "wake": runTask(doWake); return;
+      case "set-view":
+        applyView(el.dataset.view || "simple", { persist: true, scroll: true });
+        return;
       case "settings": openSettingsModal(); return;
       case "notifications": openNotificationsModal(); return;
       case "notify-filter":
@@ -1997,6 +2257,28 @@
   });
 
   /* ------------------------------------------------------------------ polling */
+  function renderOverviewNotice({ tone = "warn", kicker = "Connection", title, sub = "", detail = "", action = "" }) {
+    const hero = $("#overview-hero");
+    if (hero) {
+      const iconName = tone === "bad" ? "alert" : tone === "warn" ? "alert" : "power";
+      hero.className = `overview-hero ov-hero-${tone}`;
+      hero.innerHTML = `
+        <div class="ov-hero-main">
+          <div class="ov-hero-icon">${icon(iconName)}</div>
+          <div class="ov-hero-copy">
+            <div class="ov-kicker">${esc(kicker)}</div>
+            <h1 class="ov-hero-title">${esc(title)}</h1>
+            <p class="ov-hero-sub">${esc(sub)}</p>
+          </div>
+        </div>
+        ${detail ? `<div class="ov-alerts"><div class="burn-banner">${icon("info")}<div>${esc(detail)}</div></div></div>` : ""}
+        ${action ? `<div class="ov-notice-actions">${action}</div>` : ""}`;
+    }
+    $("#overview-actions")?.classList.add("hidden");
+    $("#overview-extra")?.classList.add("hidden");
+    $("#overview-hint")?.classList.add("hidden");
+  }
+
   function renderOffline(message) {
     const protPill = $("#pill-protection");
     const wirePill = $("#pill-wiring");
@@ -2006,13 +2288,21 @@
       render();
       return;
     }
+    const auth = state.authBlocked;
+    renderOverviewNotice({
+      tone: "warn",
+      kicker: "Connection",
+      title: auth ? "Session token expired" : "CouchHop is not reachable",
+      sub: auth ? "Reload from the current CouchHop window or URL to reconnect." : "The local control server did not answer. Retrying every few seconds.",
+      detail: `${message || "Connection failed."}${auth ? " Each CouchHop start uses a fresh local session token." : ""}`,
+      action: `<button class="btn btn-primary" type="button" data-action="${auth ? "reload" : "retry"}">${icon("refresh")} ${auth ? "Reload page" : "Retry connection"}</button>`,
+    });
     $("#guard-panel")?.classList.add("hidden");
     $("#stats-grid")?.classList.add("hidden");
     $(".main-grid")?.classList.add("hidden");
     $(".hero-grid")?.classList.add("single");
     const panel = $("#protection-panel");
     if (!panel) return;
-    const auth = state.authBlocked;
     panel.innerHTML = `
       <div class="panel-head">
         <div class="panel-head-copy">
@@ -2034,6 +2324,13 @@
     setPill($("#pill-protection"), "bad", "STOPPED");
     setPill($("#pill-wiring"), "dim", "OFFLINE");
     document.querySelectorAll(".app-shell button").forEach((btn) => { btn.disabled = true; });
+    renderOverviewNotice({
+      tone: "idle",
+      kicker: "Session",
+      title: "CouchHop has exited",
+      sub: "The local proxy, watcher, and guard are off.",
+      detail: "OpenCode was restored according to your exit setting. You can close this window. Start CouchHop again from its launcher to resume control.",
+    });
     const panel = $("#protection-panel");
     if (!panel) return;
     panel.innerHTML = `
@@ -2093,6 +2390,7 @@
     else pendingSettings = true;
   });
 
+  applyView(readSavedView());
   setInterval(() => { refreshState(); }, 2000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) refreshState();

@@ -10,7 +10,7 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/app.css">
 </head>
-<body>
+<body data-view="simple">
   <div class="busy-bar" aria-hidden="true"></div>
   <div class="bg-aurora" aria-hidden="true"></div>
   <div class="bg-grid" aria-hidden="true"></div>
@@ -20,11 +20,18 @@
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">
           <svg viewBox="0 0 44 44" role="img">
-            <path d="M4 4h28l8 8v28H12l-8-8z" fill="#f2b318"/>
-            <path d="M12 27v-6.5a2.5 2.5 0 0 1 5 0V22h10v-1.5a2.5 2.5 0 0 1 5 0V27a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 12 27z" fill="#1a1408"/>
-            <path d="M17 24.5h10" stroke="#f2b318" stroke-width="1.6" stroke-linecap="round"/>
-            <path d="M21 12h11" stroke="#1a1408" stroke-width="2.2" stroke-linecap="round"/>
-            <path d="M28.5 8.5 32.5 12l-4 3.5" fill="none" stroke="#1a1408" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            <defs>
+              <linearGradient id="ch-mark" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#c6abff"/>
+                <stop offset="0.52" stop-color="#9a70ff"/>
+                <stop offset="1" stop-color="#6f48dc"/>
+              </linearGradient>
+            </defs>
+            <path d="M4 4h28l8 8v28H12l-8-8z" fill="url(#ch-mark)"/>
+            <path d="M12 27v-6.5a2.5 2.5 0 0 1 5 0V22h10v-1.5a2.5 2.5 0 0 1 5 0V27a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 12 27z" fill="#150f22"/>
+            <path d="M17 24.5h10" stroke="#c6abff" stroke-width="1.6" stroke-linecap="round"/>
+            <path d="M21 12h11" stroke="#150f22" stroke-width="2.2" stroke-linecap="round"/>
+            <path d="M28.5 8.5 32.5 12l-4 3.5" fill="none" stroke="#150f22" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </div>
         <div class="brand-copy">
@@ -42,36 +49,61 @@
         <div class="pill pill-dim" id="pill-wiring">
           <span class="dot"></span><span class="pill-text">CHECKING</span>
         </div>
+        <div class="view-switch" role="group" aria-label="Interface view">
+          <button class="view-btn active" type="button" data-action="set-view" data-view="simple" aria-pressed="true" title="Simple overview">Overview</button>
+          <button class="view-btn" type="button" data-action="set-view" data-view="advanced" aria-pressed="false" title="All controls, sessions, routing and diagnostics">Advanced</button>
+        </div>
         <div class="bell-wrap">
           <button class="btn btn-icon bell-btn" id="btn-notifications" data-action="notifications" type="button" aria-label="Notifications" title="Notifications">
             <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M6 9a6 6 0 0 1 12 0c0 5 2 6.5 2 6.5H4S6 14 6 9z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 19a2.2 2.2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
           </button>
           <span class="bell-badge hidden" id="bell-badge" aria-hidden="true">0</span>
         </div>
-        <button class="btn btn-primary" id="btn-fix" data-action="fix" type="button">
-          <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4 2.5-2.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span>Fix everything</span>
-        </button>
-        <button class="btn" id="btn-launch" data-action="launch" type="button">
-          <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M8 5.5v13l11-6.5-11-6.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
-          <span>Launch OpenCode</span>
-        </button>
       </div>
     </header>
 
     <main>
-      <section class="hero-grid" aria-label="Overview">
-        <article class="panel protection-panel" id="protection-panel"></article>
-        <article class="panel guard-panel" id="guard-panel"></article>
+      <section class="overview-panel" id="overview-panel" aria-label="Overview">
+        <div class="overview-hero" id="overview-hero"></div>
+        <div class="overview-actions" id="overview-actions" aria-label="Primary actions"></div>
+        <div class="overview-extra" id="overview-extra">
+          <section class="overview-card overview-controls" id="overview-controls" aria-label="Protection essentials"></section>
+          <section class="overview-card overview-recent" id="overview-recent" aria-label="Recent activity"></section>
+        </div>
+        <div class="overview-hint" id="overview-hint">
+          <span>That’s the essentials.</span>
+          <button class="link-inline" type="button" data-action="set-view" data-view="advanced">Open sessions, routing, logs &amp; diagnostics
+            <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M4 12h15"/><path d="m13 6 6 6-6 6"/></svg>
+          </button>
+        </div>
       </section>
 
-      <section class="stats-grid" id="stats-grid" aria-label="Statistics"></section>
+      <section class="advanced-view" id="advanced-view" aria-label="Advanced controls">
+        <div class="advanced-head">
+          <div>
+            <div class="eyebrow">Advanced</div>
+            <h1 class="advanced-title">Full control room</h1>
+            <p class="advanced-sub">Protection details, recovery queue, proxy traffic, routing, system checks and the live log.</p>
+          </div>
+          <button class="btn btn-ghost btn-sm" type="button" data-action="set-view" data-view="simple">
+            <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M20 12H5"/><path d="m11 6-6 6 6 6"/></svg>
+            Back to overview
+          </button>
+        </div>
 
-      <section class="main-grid">
-        <article class="panel sessions-panel" id="sessions-panel"></article>
-        <article class="panel activity-panel" id="activity-panel"></article>
-        <article class="panel route-panel" id="route-panel"></article>
-        <article class="panel diagnostics-panel" id="diagnostics-panel"></article>
+        <section class="hero-grid" aria-label="Protection overview">
+          <article class="panel protection-panel" id="protection-panel"></article>
+          <article class="panel guard-panel" id="guard-panel"></article>
+        </section>
+
+        <section class="stats-grid" id="stats-grid" aria-label="Statistics"></section>
+
+        <section class="main-grid">
+          <article class="panel sessions-panel" id="sessions-panel"></article>
+          <article class="panel activity-panel" id="activity-panel"></article>
+          <article class="panel route-panel" id="route-panel"></article>
+          <article class="panel diagnostics-panel" id="diagnostics-panel"></article>
+        </section>
       </section>
     </main>
 

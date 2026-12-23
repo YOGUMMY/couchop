@@ -1,21 +1,23 @@
-# CouchHop v2.3.2
+# CouchHop v2.4.0
 
 ![CouchHop — OpenCode control center for Windows](assets/banner.png)
 
 **CouchHop** is a native Windows control center for OpenCode 2.6.x. When a free-tier limit interrupts a chat, CouchHop rotates the egress path, verifies fresh quota with a temporary probe chat, and continues the work in a new session seeded with compact context. It can run quietly in the notification area, start with Windows, and announce every limit, hop, probe, and recovery with tray balloons and an in-app notification center.
 
+The v2.4.0 interface opens on a calm **Overview** and keeps the full control room one click away under **Advanced**, wrapped in a deep purple theme.
+
 Inspired by **openhop**. Made by **[YOGUMMY](https://github.com/YOGUMMY)**.
 
-[![Download CouchHop.exe v2.3.2](https://img.shields.io/badge/download-CouchHop.exe%20v2.3.2-f2b318?style=flat-square)](https://github.com/YOGUMMY/couchop/releases/tag/v2.3.2)
-![Version](https://img.shields.io/badge/version-2.3.2-f2b318?style=flat-square)
-![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-151619?style=flat-square)
-[![License](https://img.shields.io/badge/license-MIT-151619?style=flat-square)](LICENSE)
+[![Download CouchHop.exe v2.4.0](https://img.shields.io/badge/download-CouchHop.exe%20v2.4.0-9b74ff?style=flat-square)](https://github.com/YOGUMMY/couchop/releases/tag/v2.4.0)
+![Version](https://img.shields.io/badge/version-2.4.0-9b74ff?style=flat-square)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-21192f?style=flat-square)
+[![License](https://img.shields.io/badge/license-MIT-21192f?style=flat-square)](LICENSE)
 
-![CouchHop desktop app on Windows](assets/screenshot.png)
+![CouchHop Simple view on Windows](assets/screenshot.png)
 
 ## Download
 
-Download **`CouchHop.exe`** and the optional checksum from the [**v2.3.2 GitHub Release**](https://github.com/YOGUMMY/couchop/releases/tag/v2.3.2).
+Download **`CouchHop.exe`** and the optional checksum from the [**v2.4.0 GitHub Release**](https://github.com/YOGUMMY/couchop/releases/tag/v2.4.0).
 
 `CouchHop.exe` is a self-contained, single-file Windows app: Python, `pywebview`, the local UI, proxy, watcher, guard, tray, notifications, and OpenCode integration are all bundled. No Python install or repository download is required.
 
@@ -39,17 +41,20 @@ Get-Content .\CouchHop.exe.sha256
 
 ## What's new
 
-### v2.3.2
+### v2.4.0
+
+- **Simple by default, Advanced on demand.** The app now opens on a custom **Overview** built around what matters day to day: protection state in plain language, route / egress IP / auto-recovery / session facts, three primary actions (**Launch OpenCode**, **Hop now**, **Fix everything**), protection essentials switches, a recent-activity feed, and a single link into the full control room. The simplified / advanced split is inspired by openhop, with its own layout and styling.
+- **Advanced view keeps everything.** Toggle **Overview / Advanced** in the top bar; the choice is remembered locally on the device. The Advanced control room brings back the live cockpit rail (guard, queue, proxy, lane) and every detailed panel: Protection with proxy telemetry, Guard, Stats, Sessions, Activity, Egress route, Diagnostics, Notifications, and Settings. A **Back to overview** link sits at the top.
+- **Darker purple theme.** Deep aubergine surfaces (`#110d19`), violet accent (`#9b74ff`), and lavender-white text (`#f5f1fc`) replace the old orange/amber palette across the app UI, brand mark, icons, favicon, tray icon, window background, and the README and GitHub visuals. Former amber styles map to violet so nothing is left half-recoloured.
+- **Fixes and polish.** Session and activity scroll lists keep full-height cards instead of compressing and clipping handoff content; long diagnostic paths wrap at separators; offline and shutdown states populate the Overview notice as well.
+- **Quality:** 209 tests pass; rebuilt standalone `CouchHop.exe` with Windows version metadata (`2.4.0`).
+
+### v2.3.2 highlights
 
 - **Notification center + tray balloons.** A bell in the top bar shows unread alerts and opens a filterable feed of recent limits, recovery actions, probes, egress hops, protection changes, and system issues. Tray balloons and in-app toasts announce important events even while the window is hidden or closed.
-- **Runs in the background and starts with Windows.** New **Settings → Background & notifications** toggles control **Start with Windows**, **Keep running in the background**, and **Notifications**, with live tray/window/startup status chips. The Windows startup entry is kept in sync automatically and launches CouchHop with `--background` (minimized to the tray).
-- **Smarter automatic free-limit recovery.**
-  - The watcher now uses a monotonic SQLite `rowid` cursor and only consumes complete log lines, so free-limit errors are not missed or replayed across sessions.
-  - Quota probe results expire after 120 seconds and only apply to the egress IP that produced them, so a stale "works" result cannot block a burn or hop.
-  - Handed-off or resolved chats reopen when OpenCode reports a newer free limit, and recovery retries the old chat on fresh egress before falling back to a fresh continuation chat.
-  - A successful resume or continuation leaves the live OpenCode CLI process running so the resumed generation is not aborted.
-- **Coloring polish.** Higher-contrast muted/dim text and clearer bell, badge, notification, chip, and settings-status styles while keeping the amber chamfer couch-and-arrow branding and graphite/cream palette.
-- **Quality:** 209 tests pass; rebuilt standalone `CouchHop.exe` with Windows version metadata (`2.3.2`).
+- **Runs in the background and starts with Windows.** **Settings → Background & notifications** toggles control **Start with Windows**, **Keep running in the background**, and **Notifications**, with live tray/window/startup status chips.
+- **Smarter automatic free-limit recovery.** Monotonic SQLite `rowid` cursor and complete-line log tailing; 120-second, egress-IP-scoped probe results; reopened handed-off chats; one old-chat retry on fresh egress before a fresh continuation; live CLI processes left running after a successful resume.
+- **Coloring polish and quality.** Higher-contrast muted/dim text and clearer bell, badge, notification, chip, and settings-status styles; 209 tests.
 
 ### v2.3.1 highlights
 
@@ -68,6 +73,14 @@ Get-Content .\CouchHop.exe.sha256
 
 All screenshots use demo data and documentation IP ranges.
 
+**Simple by default.** The Overview shows whether OpenCode is protected, where traffic is going, and the switches that matter day to day — without the dashboard clutter.
+
+![CouchHop Simple overview with protection status, primary actions, protection essentials, and recent activity](assets/screenshot.png)
+
+**Advanced when you need it.** Switch to the full control room for the cockpit rail, proxy telemetry, guard details, live stats, recovery queue, activity log, egress lanes, and diagnostics.
+
+![CouchHop Advanced view with the cockpit rail, Protection panel with live proxy telemetry, Guard panel, and stats cards](assets/shot-advanced.png)
+
 **Notifications and background controls.** Tray balloons and toasts announce important events while the window is hidden; the bell keeps the latest alerts with category filters and read state.
 
 ![Notifications modal with recovery alerts beside the Background & notifications settings section](assets/shot-notifications.png)
@@ -80,9 +93,9 @@ All screenshots use demo data and documentation IP ranges.
 
 ![Egress route panel showing OpenCode, the CouchHop proxy, Cloudflare WARP, and Internet, beside the automated recovery card](assets/shot-routing.png)
 
-**Diagnostics.** Live checks for WARP, Tor, OpenCode CLI/service/Desktop, desktop/tray/startup state, proxy wiring, backups, local proxy stats, and database/log discovery.
+**Diagnostics and privacy.** Live checks for WARP, Tor, OpenCode CLI/service/Desktop, desktop/tray/startup state, proxy wiring, backups, local proxy stats, and database/log discovery — backed by a local-only, token-authenticated design.
 
-![Diagnostics panel with green checks for WARP, Tor, OpenCode CLI, service, Desktop, desktop and startup, wiring, backups, local proxy, database and log](assets/shot-diagnostics.png)
+![Diagnostics panel with green checks beside a Private by design card](assets/shot-diagnostics.png)
 
 ## Requirements
 
@@ -142,9 +155,9 @@ Egress IP checks go through the local proxy to `https://www.cloudflare.com/cdn-c
 
 ## Using CouchHop
 
-1. Start CouchHop. It opens the desktop window, adds the tray icon, starts the local proxy, watcher, and guard, checks the current egress IP, and scans the last two hours of OpenCode history. If launched with `--background` (or from the Windows startup entry) and background mode is enabled, the window starts hidden in the tray.
-2. If OpenCode still points at old openhop, the top bar shows **OTHER PROXY** and Diagnostics displays the redacted proxy URL. Nothing is changed automatically.
-3. Press **Fix everything**, **Turn protection on**, or **Wire to CouchHop** when ready.
+1. Start CouchHop. It opens the desktop window on the **Overview**, adds the tray icon, starts the local proxy, watcher, and guard, checks the current egress IP, and scans the last two hours of OpenCode history. If launched with `--background` (or from the Windows startup entry) and background mode is enabled, the window starts hidden in the tray.
+2. If OpenCode still points at old openhop, the top bar shows **OTHER PROXY** and the Advanced Diagnostics panel displays the redacted proxy URL. Nothing is changed automatically.
+3. Press **Fix everything** (available in both views), **Turn protection on**, or **Wire to CouchHop** when ready.
 4. On confirmation, CouchHop backs up `service.json`, sets `HTTPS_PROXY`, `HTTP_PROXY`, `https_proxy`, and `http_proxy` to `http://127.0.0.1:<proxy_port>`, sets `NO_PROXY` / `no_proxy` to `127.0.0.1,localhost,::1`, restarts the OpenCode service, and verifies the egress IP.
 5. Pausing protection, restoring direct mode, restoring a backup, or quitting while wired also requires confirmation. With **Restore OpenCode on exit** enabled (default), quitting while wired removes CouchHop's proxy keys and restarts the OpenCode service. Closing the window to the tray does **not** quit or restore OpenCode.
 6. To exit completely while the window is hidden, right-click the tray icon and choose **Quit** (or open the window and use **Quit** in the footer).
@@ -153,17 +166,20 @@ Egress IP checks go through the local proxy to `https://www.cloudflare.com/cdn-c
 
 ### Interface
 
-| Panel | Purpose |
+The app has two views, switched with the **Overview / Advanced** control in the top bar. CouchHop remembers your last choice locally (`localStorage`) and defaults to Overview on a fresh install.
+
+| View / Panel | Purpose |
 | --- | --- |
-| **Top bar** | Protection state, wiring state, guard/queue/proxy/lane rail, notification bell with unread badge, Fix everything, Launch OpenCode |
-| **Protection** | Master switch, lane selector, egress IP and WARP metadata, Hop now / Test quota / Check IP, live proxy telemetry |
-| **Guard** | Queue count, Auto-resume / Probe first / Auto-hop toggles, current state, next action, spent-IP streak, Nudge guard, Settings |
-| **Stats** | Blocked, resolved, continued fresh, egress hops, and probe counts |
-| **Sessions** | Recovery queue with status, model, attempts, reset times, per-chat actions, continuation target, context chips, and seed preview |
-| **Activity** | Live event feed, mirrored to `couchhop.log` |
-| **Egress route** | OpenCode → local proxy → active lane → Internet, with lane readiness and repair actions |
-| **Diagnostics** | Checks for WARP, Tor, OpenCode CLI/service/Desktop, desktop/tray/startup state, wiring, backups, proxy stats, database/log paths, and data-folder shortcuts |
-| **Notifications** | Bell modal with category filters (All, Unread, Limits, Recovery, Probes, Egress, Protection, System), unread dots, mark-all-read, clear, and per-item read |
+| **Top bar** | Brand, protection and wiring pills, Overview / Advanced switch, notification bell with unread badge; in Advanced also the guard / queue / proxy / lane rail |
+| **Overview (Simple view)** | Plain-language protection hero, route / egress IP / auto-recovery / session facts, **Launch OpenCode** / **Hop now** / **Fix everything** actions, protection essentials switches (Protection, Auto recovery, Probe first, Auto-hop), recent activity with **Alerts**, and **Open sessions, routing, logs & diagnostics** |
+| **Protection (Advanced)** | Master switch, lane selector, egress IP and WARP metadata, Hop now / Test quota / Check IP, live proxy telemetry |
+| **Guard (Advanced)** | Queue count, Auto-resume / Probe first / Auto-hop toggles, current state, next action, spent-IP streak, Nudge guard, Settings |
+| **Stats (Advanced)** | Blocked, resolved, continued fresh, egress hops, and probe counts |
+| **Sessions (Advanced)** | Recovery queue with status, model, attempts, reset times, per-chat actions, continuation target, context chips, and seed preview |
+| **Activity (Advanced)** | Live event feed, mirrored to `couchhop.log` |
+| **Egress route (Advanced)** | OpenCode → local proxy → active lane → Internet, with lane readiness and repair actions |
+| **Diagnostics (Advanced)** | Checks for WARP, Tor, OpenCode CLI/service/Desktop, desktop/tray/startup state, wiring, backups, proxy stats, database/log paths, and data-folder shortcuts |
+| **Notifications (bell)** | Modal with category filters (All, Unread, Limits, Recovery, Probes, Egress, Protection, System), unread dots, mark-all-read, clear, and per-item read |
 | **Settings** | Probe model, custom proxy, recovery toggles, **Background & notifications** toggles with live status chips, timing and limits |
 
 Sensitive actions open a confirmation dialog first.
@@ -241,7 +257,7 @@ Expired burn entries are pruned; finished sessions older than 24 hours are remov
 
 - **Local only:** the UI/API listens on `127.0.0.1:42817` and the proxy on `127.0.0.1:42828`. There is no remote content, telemetry, CDN, or external font.
 - **Token-authenticated API:** each run generates a random token embedded in the page and required as `X-CouchHop-Token` on every `/api/*` endpoint except `/api/health`.
-- **POST protection:** rejects cross-origin `Origin` headers, requires the token, caps bodies at 64 KiB, and accepts JSON objects only. New `/api/notifications/read` and `/api/notifications/clear` endpoints use the same protections.
+- **POST protection:** rejects cross-origin `Origin` headers, requires the token, caps bodies at 64 KiB, and accepts JSON objects only. `/api/notifications/read` and `/api/notifications/clear` use the same protections.
 - **Strict browser policy:** `Content-Security-Policy` allows only same-origin assets; responses include `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
 - **Allowlisted external link:** `/api/open-link` only accepts the named `github` target and opens `https://github.com/YOGUMMY` in the system browser.
 - **Bounded registry footprint:** the only registry change is the `CouchHop` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, written only from the explicit **Start with Windows** setting or startup sync, never elevated.
@@ -276,7 +292,7 @@ Only runtime files are bundled. Build outputs (`CouchHop.exe`, `dist/`, `build/`
 py -3 -m unittest discover -s tests -t .
 ```
 
-Expected: **209 tests pass** in about 62 seconds on Windows. The suite uses temporary environments, fake startup-registry objects, fake tray controllers, and local fake servers; WARP, Tor, OpenCode, the real Run key, and the real tray are not required.
+Expected: **209 tests pass** in about a minute on Windows. The suite uses temporary environments, fake startup-registry objects, fake tray controllers, and local fake servers; WARP, Tor, OpenCode, the real Run key, and the real tray are not required.
 
 ### Project layout
 
@@ -323,6 +339,7 @@ CouchHop/
 - **Service restart failed after wiring:** the save and backup succeeded; restart OpenCode manually. The app reports a warning and adds a notification.
 - **OpenCode not detected:** use **Launch OpenCode** or check CLI/Desktop/DB/log paths in Diagnostics; override them with the environment variables above.
 - **A chat keeps hitting the limit:** run **Test quota** or **Hop now**. CouchHop already retries the old chat on fresh egress once more before creating a fresh continuation; use **Continue fresh** to skip the retry.
+- **Can't find a detailed panel:** switch the top bar from **Overview** to **Advanced**. The choice is remembered next time.
 - **"Session token expired" in a window:** reload or reopen the window. Each CouchHop start uses a new local token.
 
 ## Credits
