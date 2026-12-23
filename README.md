@@ -1,15 +1,15 @@
-# CouchHop v2.4.2
+# CouchHop v2.4.3
 
 ![CouchHop — OpenCode control center for Windows](assets/banner.png)
 
 **CouchHop** is a native Windows control center for OpenCode 2.6.x. When a free-tier limit interrupts a chat, CouchHop rotates the egress path, verifies fresh quota with a temporary probe chat, and continues the work in a new session seeded with compact context. It can run quietly in the notification area, start with Windows, and announce every limit, hop, probe, and recovery with tray balloons and an in-app notification center.
 
-The v2.4.2 interface opens on a calm **Overview** and keeps the full control room one click away under **Advanced**, wrapped in a deep purple theme and a rounded frameless Windows window.
+The v2.4.3 interface opens on a calm **Overview** and keeps the full control room one click away under **Advanced**, wrapped in a deep purple theme and a rounded frameless Windows window.
 
 Inspired by **openhop**. Made by **[YOGUMMY](https://github.com/YOGUMMY)**.
 
-[![Download CouchHop.exe v2.4.2](https://img.shields.io/badge/download-CouchHop.exe%20v2.4.2-9b74ff?style=flat-square)](https://github.com/YOGUMMY/couchop/releases/tag/v2.4.2)
-![Version](https://img.shields.io/badge/version-2.4.2-9b74ff?style=flat-square)
+[![Download CouchHop.exe v2.4.3](https://img.shields.io/badge/download-CouchHop.exe%20v2.4.3-9b74ff?style=flat-square)](https://github.com/YOGUMMY/couchop/releases/tag/v2.4.3)
+![Version](https://img.shields.io/badge/version-2.4.3-9b74ff?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-21192f?style=flat-square)
 [![License](https://img.shields.io/badge/license-MIT-21192f?style=flat-square)](LICENSE)
 
@@ -17,7 +17,7 @@ Inspired by **openhop**. Made by **[YOGUMMY](https://github.com/YOGUMMY)**.
 
 ## Download
 
-Download **`CouchHop.exe`** and the optional checksum from the [**v2.4.2 GitHub Release**](https://github.com/YOGUMMY/couchop/releases/tag/v2.4.2).
+Download **`CouchHop.exe`** and the optional checksum from the [**v2.4.3 GitHub Release**](https://github.com/YOGUMMY/couchop/releases/tag/v2.4.3).
 
 `CouchHop.exe` is a self-contained, single-file Windows app: Python, `pywebview`, the local UI, proxy, watcher, guard, tray, notifications, and OpenCode integration are all bundled. No Python install or repository download is required.
 
@@ -40,6 +40,12 @@ Get-Content .\CouchHop.exe.sha256
 - **Build it yourself:** see [Build from source](#build-from-source).
 
 ## What's new
+
+### v2.4.3
+
+- **CouchHop logo now appears in Microsoft Edge downloads.** The 16–128px icon frames are stored as uncompressed 32-bit BMP/DIB entries while the 256px frame stays PNG, so Edge's fileicon service renders the purple CouchHop mark in the downloads page and flyout instead of the generic executable icon. Chrome and Explorer rendering are unchanged.
+- **Everything from v2.4.2 preserved.** Truly transparent rounded corners, no maximize, custom title bar, docked Overview controls, tray and background running, notifications, startup, recovery, and OpenCode wiring/state are untouched.
+- **Quality:** 210 tests pass; rebuilt standalone `CouchHop.exe` with Windows version metadata (`2.4.3`).
 
 ### v2.4.2
 

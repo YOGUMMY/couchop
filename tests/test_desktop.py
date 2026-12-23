@@ -116,8 +116,8 @@ def wait_until(predicate, timeout: float = 2.0) -> bool:
 
 
 class DesktopTests(unittest.TestCase):
-    def test_version_is_2_4_2(self) -> None:
-        self.assertEqual(__version__, "2.4.2")
+    def test_version_is_2_4_3(self) -> None:
+        self.assertEqual(__version__, "2.4.3")
 
     def test_custom_window_chrome_is_rounded_and_has_no_maximize(self) -> None:
         html = (WEB / "index.html").read_text(encoding="utf-8")
@@ -214,6 +214,23 @@ class DesktopTests(unittest.TestCase):
         reserved, kind, count = struct.unpack_from("<HHH", raw, 0)
         self.assertEqual((reserved, kind), (0, 1))
         self.assertGreaterEqual(count, 5, "expected a multi-size .ico")
+
+        # Edge's fileicon service needs uncompressed BMP entries for 16-128px;
+        # only the 256px frame should be PNG-compressed.
+        sizes = set()
+        for i in range(count):
+            w, h, _cc, _res, _planes, _bpp, size, offset = struct.unpack_from(
+                "<BBBBHHII", raw, 6 + i * 16
+            )
+            w = w or 256
+            h = h or 256
+            sizes.add((w, h))
+            blob = raw[offset:offset + size]
+            if w >= 256:
+                self.assertTrue(blob.startswith(b"\x89PNG\r\n\x1a\n"), "256px icon should be PNG")
+            else:
+                self.assertEqual(struct.unpack_from("<I", blob, 0)[0], 40, f"{w}px icon should be BMP")
+        self.assertEqual(sizes, {(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)})
 
         # Header uses the inline chamfer couch-and-arrow mark and new favicon.
         html = (WEB / "index.html").read_text(encoding="utf-8")
