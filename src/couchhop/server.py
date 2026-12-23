@@ -267,6 +267,8 @@ class _Handler(BaseHTTPRequestHandler):
             return {"ok": True, "message": "Guard nudged."}
         if path == "/api/open-folder":
             return app.open_folder(str(data.get("which") or "data"))
+        if path == "/api/open-link":
+            return app.open_link(str(data.get("target") or "github"))
         if path == "/api/shutdown":
             threading.Timer(0.25, app.request_shutdown).start()
             return {"ok": True, "message": "CouchHop is shutting down."}

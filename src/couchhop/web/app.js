@@ -1484,6 +1484,11 @@
     return { message: res.message || (res.ok ? "Folder opened." : "Could not open folder."), tone: res.ok ? "ok" : "warn" };
   }
 
+  async function doOpenLink(target) {
+    const res = await api("/api/open-link", { target });
+    return { message: res.message || (res.ok ? "Link opened." : "Could not open link."), tone: res.ok ? "ok" : "warn" };
+  }
+
   async function doSetLane(lane) {
     const res = await api("/api/lane", { lane });
     let tone = res.ok ? (res.ip_ok === false ? "warn" : "ok") : "warn";
@@ -1609,6 +1614,9 @@
       case "warp-repair": runTask(doWarpRepair); return;
       case "open-folder":
         runTask(() => doOpenFolder(el.dataset.which || "data"));
+        return;
+      case "open-link":
+        runTask(() => doOpenLink(el.dataset.target || "github"));
         return;
       case "wire-couchhop": confirmWireCouchhop(); return;
       case "wire-direct": confirmWireDirect(); return;

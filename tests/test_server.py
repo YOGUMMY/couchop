@@ -5,6 +5,7 @@ import http.client
 import json
 import re
 import unittest
+from unittest import mock
 
 from couchhop import __version__
 from couchhop.server import WebServer
@@ -291,6 +292,20 @@ class ServerTests(TempEnvTestCase):
         status, _, data, _ = self._json("POST", "/api/resume", {"session_id": "ses_old0000004", "fork": False}, origin=self.origin)
         self.assertEqual(status, 200)
         self.assertEqual(resume_calls[-1], ("ses_old0000004", False, True))
+
+    def test_open_link_endpoint_uses_allowlist(self) -> None:
+        with mock.patch("couchhop.app._open_external") as open_external:
+            status, _, data, _ = self._json("POST", "/api/open-link", {"target": "github"}, origin=self.origin)
+            self.assertEqual(status, 200)
+            self.assertTrue(data["ok"])
+            open_external.assert_called_once_with("https://github.com/YOGUMMY")
+
+            open_external.reset_mock()
+            status, _, data, _ = self._json("POST", "/api/open-link", {"target": "https://evil.example"}, origin=self.origin)
+            self.assertEqual(status, 200)
+            self.assertFalse(data["ok"])
+            self.assertIn("Unknown link", data["message"])
+            open_external.assert_not_called()
 
     def test_shutdown_endpoint_requests_shutdown(self) -> None:
         self.assertFalse(self.app._shutdown_event.is_set())

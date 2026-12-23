@@ -25,8 +25,8 @@ WEB = SRC / "couchhop" / "web"
 
 
 class DesktopTests(unittest.TestCase):
-    def test_version_is_2_3_0(self) -> None:
-        self.assertEqual(__version__, "2.3.0")
+    def test_version_is_2_3_1(self) -> None:
+        self.assertEqual(__version__, "2.3.1")
 
     def test_brand_assets_exist_and_match_web_bundle(self) -> None:
         for name in (
@@ -54,6 +54,10 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("/favicon.svg", html)
         self.assertIn("M4 4h28l8 8v28H12l-8-8z", html)
         self.assertIn("Desktop app", html)
+        self.assertIn("Inspired by openhop", html)
+        self.assertIn("Made by YOGUMMY", html)
+        self.assertIn('data-action="open-link"', html)
+        self.assertIn('data-target="github"', html)
         self.assertNotIn("feather", html.lower())
 
     def test_app_icon_env_override(self) -> None:

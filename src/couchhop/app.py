@@ -27,6 +27,20 @@ from .util import (
 )
 from .watcher import OpenCodeWatcher
 
+EXTERNAL_LINKS: dict[str, tuple[str, str]] = {
+    "github": ("https://github.com/YOGUMMY", "Opened github.com/YOGUMMY."),
+}
+
+
+def _open_external(target: str) -> None:
+    """Open a folder or URL with the platform's default handler."""
+    if sys.platform == "win32" and hasattr(os, "startfile"):
+        os.startfile(target)  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", target])
+    else:
+        subprocess.Popen(["xdg-open", target])
+
 
 class CouchHopApp:
     def __init__(
@@ -1236,15 +1250,21 @@ class CouchHopApp:
             return {"ok": False, "message": "Unknown folder."}
         try:
             path.mkdir(parents=True, exist_ok=True)
-            if sys.platform == "win32" and hasattr(os, "startfile"):
-                os.startfile(str(path))  # type: ignore[attr-defined]
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(path)])
-            else:
-                subprocess.Popen(["xdg-open", str(path)])
+            _open_external(str(path))
             return {"ok": True, "message": f"Opened {path.name}."}
         except Exception as exc:
             return {"ok": False, "message": f"Could not open folder: {exc}"}
+
+    def open_link(self, target: str = "github") -> dict[str, Any]:
+        entry = EXTERNAL_LINKS.get(str(target or ""))
+        if entry is None:
+            return {"ok": False, "message": "Unknown link."}
+        url, opened_message = entry
+        try:
+            _open_external(url)
+            return {"ok": True, "message": opened_message}
+        except Exception as exc:
+            return {"ok": False, "message": f"Could not open link: {exc}"}
 
     # ------------------------------------------------------------------ snapshot
     def snapshot(self) -> dict[str, Any]:

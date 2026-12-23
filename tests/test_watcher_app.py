@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 import unittest
+from unittest import mock
 
 from couchhop.events import EventBus
 from couchhop.watcher import OpenCodeWatcher
@@ -803,6 +804,20 @@ class ContinuationAppTests(TempEnvTestCase):
         self.assertEqual(ids, ["ses_root000009", "ses_root000008", "ses_fork000008"])
         ids_all = [r["id"] for r in self.app.get_blocked_sessions()]
         self.assertEqual(ids_all, ["ses_root000009", "ses_root000008", "ses_root000010", "ses_fork000008"])
+
+    def test_open_link_only_opens_allowlisted_targets(self) -> None:
+        with mock.patch("couchhop.app._open_external") as open_external:
+            for target in ("", "https://evil.example", "repo", "../github"):
+                res = self.app.open_link(target)
+                self.assertFalse(res["ok"])
+                open_external.assert_not_called()
+            res = self.app.open_link("github")
+            self.assertTrue(res["ok"])
+            open_external.assert_called_once_with("https://github.com/YOGUMMY")
+            open_external.side_effect = OSError("no browser")
+            res = self.app.open_link("github")
+            self.assertFalse(res["ok"])
+            self.assertIn("Could not open link", res["message"])
 
     def test_snapshot_exposes_continuation_fields_and_stats_defaults(self) -> None:
         now = time.time()
