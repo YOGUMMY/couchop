@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "couchhop"
-version = "2.4.0"
+version = "2.4.1"
 description = "Desktop OpenCode control center for free-limit recovery and egress rotation"
 readme = "README.md"
 requires-python = ">=3.11"

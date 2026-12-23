@@ -1,15 +1,15 @@
-# CouchHop v2.4.0
+# CouchHop v2.4.1
 
 ![CouchHop — OpenCode control center for Windows](assets/banner.png)
 
 **CouchHop** is a native Windows control center for OpenCode 2.6.x. When a free-tier limit interrupts a chat, CouchHop rotates the egress path, verifies fresh quota with a temporary probe chat, and continues the work in a new session seeded with compact context. It can run quietly in the notification area, start with Windows, and announce every limit, hop, probe, and recovery with tray balloons and an in-app notification center.
 
-The v2.4.0 interface opens on a calm **Overview** and keeps the full control room one click away under **Advanced**, wrapped in a deep purple theme.
+The v2.4.1 interface opens on a calm **Overview** and keeps the full control room one click away under **Advanced**, wrapped in a deep purple theme and a rounded frameless Windows window.
 
 Inspired by **openhop**. Made by **[YOGUMMY](https://github.com/YOGUMMY)**.
 
-[![Download CouchHop.exe v2.4.0](https://img.shields.io/badge/download-CouchHop.exe%20v2.4.0-9b74ff?style=flat-square)](https://github.com/YOGUMMY/couchop/releases/tag/v2.4.0)
-![Version](https://img.shields.io/badge/version-2.4.0-9b74ff?style=flat-square)
+[![Download CouchHop.exe v2.4.1](https://img.shields.io/badge/download-CouchHop.exe%20v2.4.1-9b74ff?style=flat-square)](https://github.com/YOGUMMY/couchop/releases/tag/v2.4.1)
+![Version](https://img.shields.io/badge/version-2.4.1-9b74ff?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-21192f?style=flat-square)
 [![License](https://img.shields.io/badge/license-MIT-21192f?style=flat-square)](LICENSE)
 
@@ -17,7 +17,7 @@ Inspired by **openhop**. Made by **[YOGUMMY](https://github.com/YOGUMMY)**.
 
 ## Download
 
-Download **`CouchHop.exe`** and the optional checksum from the [**v2.4.0 GitHub Release**](https://github.com/YOGUMMY/couchop/releases/tag/v2.4.0).
+Download **`CouchHop.exe`** and the optional checksum from the [**v2.4.1 GitHub Release**](https://github.com/YOGUMMY/couchop/releases/tag/v2.4.1).
 
 `CouchHop.exe` is a self-contained, single-file Windows app: Python, `pywebview`, the local UI, proxy, watcher, guard, tray, notifications, and OpenCode integration are all bundled. No Python install or repository download is required.
 
@@ -40,6 +40,13 @@ Get-Content .\CouchHop.exe.sha256
 - **Build it yourself:** see [Build from source](#build-from-source).
 
 ## What's new
+
+### v2.4.1
+
+- **Rounded frameless desktop window.** The native window region and the in-app SVG frame now share matching 18px rounded corners, replacing the slanted chamfered outline. DWM's own corner rounding and 1px border are suppressed so no second dark rim appears outside the violet frame edge. The custom title bar carries the CouchHop mark, wordmark, rule, **OPENCODE CONTROL CENTER** subtitle, a version chip, and only **minimize** and **close** controls. Maximize, double-click-to-maximize, fullscreen, and Windows snap-to-top are disabled.
+- **Docked overview controls.** In the desktop app the protection and wiring pills plus the **Overview / Advanced** switch dock into the top-right of the Overview hero card, and the notification bell moves to the bottom-right of the Overview panel. The empty top row is gone, the duplicated in-page brand is hidden while the title bar is active, the footer gap is tightened, and scrollbars are hidden app-wide while wheel, touch, and keyboard scrolling still work.
+- **Browser fallback preserved.** Opening the local URL in a normal browser keeps the in-page brand, top-bar pills, view switch, and bell, with no window frame or resize handles.
+- **Quality:** 210 tests pass; rebuilt standalone `CouchHop.exe` with Windows version metadata (`2.4.1`).
 
 ### v2.4.0
 
@@ -166,11 +173,13 @@ Egress IP checks go through the local proxy to `https://www.cloudflare.com/cdn-c
 
 ### Interface
 
-The app has two views, switched with the **Overview / Advanced** control in the top bar. CouchHop remembers your last choice locally (`localStorage`) and defaults to Overview on a fresh install.
+The app has two views, switched with the **Overview / Advanced** control. CouchHop remembers your last choice locally (`localStorage`) and defaults to Overview on a fresh install.
 
 | View / Panel | Purpose |
 | --- | --- |
-| **Top bar** | Brand, protection and wiring pills, Overview / Advanced switch, notification bell with unread badge; in Advanced also the guard / queue / proxy / lane rail |
+| **Title bar (desktop)** | CouchHop mark and wordmark, **OPENCODE CONTROL CENTER** subtitle, version chip, minimize and close only (no maximize/fullscreen) |
+| **Overview dock** | In the desktop app, the protection and wiring pills and the Overview / Advanced switch sit in the top-right of the hero card; the notification bell with unread badge sits at the bottom-right of the Overview panel |
+| **Top bar (Advanced / browser)** | In Advanced or in a browser tab: brand, protection and wiring pills, Overview / Advanced switch, notification bell; in Advanced also the guard / queue / proxy / lane rail |
 | **Overview (Simple view)** | Plain-language protection hero, route / egress IP / auto-recovery / session facts, **Launch OpenCode** / **Hop now** / **Fix everything** actions, protection essentials switches (Protection, Auto recovery, Probe first, Auto-hop), recent activity with **Alerts**, and **Open sessions, routing, logs & diagnostics** |
 | **Protection (Advanced)** | Master switch, lane selector, egress IP and WARP metadata, Hop now / Test quota / Check IP, live proxy telemetry |
 | **Guard (Advanced)** | Queue count, Auto-resume / Probe first / Auto-hop toggles, current state, next action, spent-IP streak, Nudge guard, Settings |
@@ -292,7 +301,7 @@ Only runtime files are bundled. Build outputs (`CouchHop.exe`, `dist/`, `build/`
 py -3 -m unittest discover -s tests -t .
 ```
 
-Expected: **209 tests pass** in about a minute on Windows. The suite uses temporary environments, fake startup-registry objects, fake tray controllers, and local fake servers; WARP, Tor, OpenCode, the real Run key, and the real tray are not required.
+Expected: **210 tests pass** in about a minute on Windows. The suite uses temporary environments, fake startup-registry objects, fake tray controllers, and local fake servers; WARP, Tor, OpenCode, the real Run key, and the real tray are not required.
 
 ### Project layout
 
@@ -339,7 +348,7 @@ CouchHop/
 - **Service restart failed after wiring:** the save and backup succeeded; restart OpenCode manually. The app reports a warning and adds a notification.
 - **OpenCode not detected:** use **Launch OpenCode** or check CLI/Desktop/DB/log paths in Diagnostics; override them with the environment variables above.
 - **A chat keeps hitting the limit:** run **Test quota** or **Hop now**. CouchHop already retries the old chat on fresh egress once more before creating a fresh continuation; use **Continue fresh** to skip the retry.
-- **Can't find a detailed panel:** switch the top bar from **Overview** to **Advanced**. The choice is remembered next time.
+- **Can't find a detailed panel:** switch from **Overview** to **Advanced** (the switch is docked in the hero in the desktop app, or in the top bar in a browser). The choice is remembered next time.
 - **"Session token expired" in a window:** reload or reopen the window. Each CouchHop start uses a new local token.
 
 ## Credits

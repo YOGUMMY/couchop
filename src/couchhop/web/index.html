@@ -15,6 +15,58 @@
   <div class="bg-aurora" aria-hidden="true"></div>
   <div class="bg-grid" aria-hidden="true"></div>
 
+  <svg class="window-frame" id="window-frame" aria-hidden="true" focusable="false">
+    <rect class="frame-edge" id="frame-edge" x="0" y="0" width="0" height="0" rx="0" ry="0"/>
+    <line class="frame-accent frame-accent-top" id="frame-accent-top"/>
+    <line class="frame-accent frame-accent-left" id="frame-accent-left"/>
+  </svg>
+
+  <div class="titlebar" id="titlebar" aria-label="Window title bar">
+    <div class="titlebar-brand" aria-hidden="true">
+      <span class="titlebar-mark">
+        <svg viewBox="0 0 44 44">
+          <defs>
+            <linearGradient id="ch-mark-title" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#c6abff"/>
+              <stop offset="0.52" stop-color="#9a70ff"/>
+              <stop offset="1" stop-color="#6f48dc"/>
+            </linearGradient>
+          </defs>
+          <path d="M4 4h28l8 8v28H12l-8-8z" fill="url(#ch-mark-title)"/>
+          <path d="M12 27v-6.5a2.5 2.5 0 0 1 5 0V22h10v-1.5a2.5 2.5 0 0 1 5 0V27a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 12 27z" fill="#150f22"/>
+          <path d="M17 24.5h10" stroke="#c6abff" stroke-width="1.6" stroke-linecap="round"/>
+          <path d="M21 12h11" stroke="#150f22" stroke-width="2.2" stroke-linecap="round"/>
+          <path d="M28.5 8.5 32.5 12l-4 3.5" fill="none" stroke="#150f22" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </span>
+      <span class="titlebar-name">COUCH<span>HOP</span></span>
+      <span class="titlebar-rule"></span>
+      <span class="titlebar-sub">OPENCODE CONTROL CENTER</span>
+    </div>
+    <div class="titlebar-right">
+      <span class="titlebar-version" title="CouchHop version"><span>v__COUCHHOP_VERSION__</span></span>
+      <div class="win-controls" role="group" aria-label="Window controls">
+        <button class="win-btn" id="win-min" type="button" aria-label="Minimize" title="Minimize">
+          <svg viewBox="0 0 12 12" class="win-ico win-ico-min" aria-hidden="true"><path d="M2.2 6.2h7.6"/></svg>
+        </button>
+        <button class="win-btn win-btn-close" id="win-close" type="button" aria-label="Close" title="Close">
+          <svg viewBox="0 0 12 12" class="win-ico win-ico-close" aria-hidden="true"><path d="m2.6 2.6 6.8 6.8M9.4 2.6 2.6 9.4"/></svg>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <div class="resize-handles" aria-hidden="true">
+    <div class="resize-handle rz-n" data-resize="n"></div>
+    <div class="resize-handle rz-s" data-resize="s"></div>
+    <div class="resize-handle rz-e" data-resize="e"></div>
+    <div class="resize-handle rz-w" data-resize="w"></div>
+    <div class="resize-handle rz-nw" data-resize="nw"></div>
+    <div class="resize-handle rz-ne" data-resize="ne"></div>
+    <div class="resize-handle rz-sw" data-resize="sw"></div>
+    <div class="resize-handle rz-se" data-resize="se"></div>
+  </div>
+
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
@@ -64,17 +116,23 @@
 
     <main>
       <section class="overview-panel" id="overview-panel" aria-label="Overview">
-        <div class="overview-hero" id="overview-hero"></div>
+        <div class="overview-hero" id="overview-hero">
+          <div class="ov-hero-body" id="overview-hero-body"></div>
+          <div class="ov-hero-dock" id="overview-hero-dock"></div>
+        </div>
         <div class="overview-actions" id="overview-actions" aria-label="Primary actions"></div>
         <div class="overview-extra" id="overview-extra">
           <section class="overview-card overview-controls" id="overview-controls" aria-label="Protection essentials"></section>
           <section class="overview-card overview-recent" id="overview-recent" aria-label="Recent activity"></section>
         </div>
-        <div class="overview-hint" id="overview-hint">
-          <span>That’s the essentials.</span>
-          <button class="link-inline" type="button" data-action="set-view" data-view="advanced">Open sessions, routing, logs &amp; diagnostics
-            <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M4 12h15"/><path d="m13 6 6 6-6 6"/></svg>
-          </button>
+        <div class="overview-bottom">
+          <div class="overview-hint" id="overview-hint">
+            <span>That’s the essentials.</span>
+            <button class="link-inline" type="button" data-action="set-view" data-view="advanced">Open sessions, routing, logs &amp; diagnostics
+              <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M4 12h15"/><path d="m13 6 6 6-6 6"/></svg>
+            </button>
+          </div>
+          <div class="overview-bell-slot" id="overview-bell-slot"></div>
         </div>
       </section>
 

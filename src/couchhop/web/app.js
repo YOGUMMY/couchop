@@ -62,6 +62,35 @@
     if (opts.scroll) {
       try { window.scrollTo({ top: 0, behavior: "smooth" }); } catch (_err) { /* ignore */ }
     }
+    syncOverviewLayout();
+  }
+
+  function syncOverviewLayout() {
+    const topbarRight = document.querySelector(".topbar-right");
+    const dock = $("#overview-hero-dock");
+    const bellSlot = $("#overview-bell-slot");
+    const bell = document.querySelector(".bell-wrap");
+    if (!topbarRight || !bell) return;
+    const desktopSimple = document.body.classList.contains("has-titlebar") && document.body.dataset.view === "simple";
+    const dockItems = [$("#pill-protection"), $("#pill-wiring"), document.querySelector(".view-switch")].filter(Boolean);
+    if (desktopSimple) {
+      if (dock) {
+        for (const el of dockItems) {
+          if (el.parentElement !== dock) dock.appendChild(el);
+        }
+      }
+      if (bellSlot && bell.parentElement !== bellSlot) bellSlot.appendChild(bell);
+      return;
+    }
+    // Advanced view or browser fallback: controls live back in the top bar,
+    // with the bell last so the original order is preserved.
+    if (bell.parentElement !== topbarRight) topbarRight.appendChild(bell);
+    const anchor = bell;
+    for (const el of dockItems) {
+      if (el.parentElement !== topbarRight || el.nextElementSibling !== anchor) {
+        topbarRight.insertBefore(el, anchor);
+      }
+    }
   }
 
   /* ------------------------------------------------------------------ icons */
@@ -480,10 +509,11 @@
 
   function renderOverview(data) {
     const hero = $("#overview-hero");
+    const heroBody = $("#overview-hero-body");
     const actions = $("#overview-actions");
     const controls = $("#overview-controls");
     const recent = $("#overview-recent");
-    if (!hero) return;
+    if (!hero || !heroBody) return;
 
     const on = Boolean(data.app.protection);
     const wiring = data.opencode?.wiring || {};
@@ -574,7 +604,7 @@
     const sessionsTone = blocked > 0 ? "warn" : "ok";
 
     hero.className = `overview-hero ov-hero-${tone}`;
-    hero.innerHTML = `
+    heroBody.innerHTML = `
       <div class="ov-hero-main">
         <div class="ov-hero-icon">${icon(heroIcon)}</div>
         <div class="ov-hero-copy">
@@ -582,7 +612,6 @@
           <h1 class="ov-hero-title">${esc(title)}</h1>
           <p class="ov-hero-sub">${esc(sub)}</p>
         </div>
-        <span class="ov-status ov-status-${tone}"><span class="dot"></span>${esc(statusLabel)}</span>
       </div>
       ${alerts.length ? `<div class="ov-alerts">${alerts.join("")}</div>` : ""}
       <div class="ov-facts">
@@ -2256,13 +2285,198 @@
     if (root && !root.classList.contains("hidden")) closeModal();
   });
 
+  /* ------------------------------------------------------------------ window chrome */
+  const chrome = {
+    ready: false,
+    api: null,
+    drag: null,
+    bindings: false,
+    probes: 0,
+  };
+
+  function windowApi() {
+    try {
+      const api = window.pywebview && window.pywebview.api;
+      if (
+        api &&
+        typeof api.minimize_window === "function" &&
+        typeof api.close_window === "function" &&
+        typeof api.begin_drag === "function" &&
+        typeof api.begin_resize === "function"
+      ) return api;
+    } catch (_err) { /* ignore */ }
+    return null;
+  }
+
+  function updateWindowFrame() {
+    const edge = $("#frame-edge");
+    const accentTop = $("#frame-accent-top");
+    const accentLeft = $("#frame-accent-left");
+    if (!edge || !accentTop || !accentLeft) return;
+    const w = Math.max(200, window.innerWidth || 0);
+    const h = Math.max(200, window.innerHeight || 0);
+    const inset = 1.25;
+    const radius = 18;
+    const rx = Math.max(1, radius - inset);
+    edge.setAttribute("x", inset.toFixed(2));
+    edge.setAttribute("y", inset.toFixed(2));
+    edge.setAttribute("width", Math.max(1, w - inset * 2).toFixed(2));
+    edge.setAttribute("height", Math.max(1, h - inset * 2).toFixed(2));
+    edge.setAttribute("rx", rx.toFixed(2));
+    edge.setAttribute("ry", rx.toFixed(2));
+    const topStart = inset + radius + 3;
+    accentTop.setAttribute("x1", topStart.toFixed(2));
+    accentTop.setAttribute("y1", (inset + 1).toFixed(2));
+    accentTop.setAttribute("x2", (topStart + 128).toFixed(2));
+    accentTop.setAttribute("y2", (inset + 1).toFixed(2));
+    const leftStart = inset + radius + 3;
+    accentLeft.setAttribute("x1", (inset + 1).toFixed(2));
+    accentLeft.setAttribute("y1", leftStart.toFixed(2));
+    accentLeft.setAttribute("x2", (inset + 1).toFixed(2));
+    accentLeft.setAttribute("y2", (leftStart + 82).toFixed(2));
+  }
+
+  function enableTitlebar() {
+    const api = windowApi();
+    if (!api) return false;
+    chrome.api = api;
+    if (chrome.ready) return true;
+    chrome.ready = true;
+    document.body.classList.add("has-titlebar");
+    syncOverviewLayout();
+    updateWindowFrame();
+    // First bridge call lets Python apply the rounded window region and lock
+    // the native form against maximizing.
+    try {
+      const pending = api.get_window_state();
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    } catch (_err) { /* ignore */ }
+    return true;
+  }
+
+  function minimizeWindow() {
+    const api = chrome.api || windowApi();
+    if (!api) return;
+    try {
+      const pending = api.minimize_window();
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    } catch (_err) { /* ignore */ }
+  }
+
+  function closeWindow() {
+    const api = chrome.api || windowApi();
+    if (!api) return;
+    try {
+      const pending = api.close_window();
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    } catch (_err) { /* ignore */ }
+  }
+
+  function bindWindowChrome() {
+    if (chrome.bindings) return;
+    chrome.bindings = true;
+    const bar = $("#titlebar");
+    if (bar) {
+      const endDrag = (event) => {
+        const drag = chrome.drag;
+        if (!drag) return;
+        if (event && drag.id !== event.pointerId) return;
+        if (!drag.dragging) chrome.drag = null;
+      };
+      bar.addEventListener("pointerdown", (event) => {
+        if (!chrome.ready || event.button !== 0) return;
+        const target = event.target instanceof Element ? event.target : null;
+        if (!target || target.closest("button, .win-controls")) return;
+        chrome.drag = { id: event.pointerId, sx: event.screenX, sy: event.screenY, dragging: false };
+        try { bar.setPointerCapture(event.pointerId); } catch (_err) { /* ignore */ }
+      });
+      bar.addEventListener("pointermove", (event) => {
+        const drag = chrome.drag;
+        if (!drag || drag.id !== event.pointerId || drag.dragging) return;
+        if (Math.hypot(event.screenX - drag.sx, event.screenY - drag.sy) < 4) return;
+        drag.dragging = true;
+        const api = chrome.api;
+        if (!api) { chrome.drag = null; return; }
+        try {
+          const pending = api.begin_drag();
+          if (pending && typeof pending.then === "function") {
+            pending.catch(() => {}).then(() => {
+              if (chrome.drag === drag) chrome.drag = null;
+            });
+          } else if (chrome.drag === drag) {
+            chrome.drag = null;
+          }
+        } catch (_err) {
+          chrome.drag = null;
+        }
+      });
+      bar.addEventListener("pointerup", endDrag);
+      bar.addEventListener("pointercancel", endDrag);
+      bar.addEventListener("lostpointercapture", () => {
+        const drag = chrome.drag;
+        if (drag && !drag.dragging) chrome.drag = null;
+      });
+      bar.addEventListener("contextmenu", (event) => {
+        if (!chrome.ready) return;
+        const target = event.target instanceof Element ? event.target : null;
+        if (target && target.closest("button, .win-controls")) return;
+        event.preventDefault();
+      });
+    }
+    $("#win-min")?.addEventListener("click", minimizeWindow);
+    $("#win-close")?.addEventListener("click", closeWindow);
+    document.querySelectorAll(".resize-handle").forEach((handle) => {
+      handle.addEventListener("pointerdown", (event) => {
+        if (!chrome.ready || event.button !== 0) return;
+        const api = chrome.api;
+        if (!api) return;
+        event.preventDefault();
+        try {
+          const pending = api.begin_resize(handle.dataset.resize || "");
+          if (pending && typeof pending.then === "function") {
+            pending.catch(() => {}).then(() => { updateWindowFrame(); });
+          }
+        } catch (_err) { /* ignore */ }
+      });
+    });
+    window.addEventListener("resize", () => { updateWindowFrame(); });
+  }
+
+  function bootWindowChrome() {
+    bindWindowChrome();
+    updateWindowFrame();
+    window.addEventListener("pywebviewready", enableTitlebar);
+    if (windowApi()) {
+      enableTitlebar();
+      return;
+    }
+    // Edge WebView2 exposes chrome.webview from the first script tick. Show the
+    // frame immediately so the page does not jump while pywebview injects its API.
+    if (window.chrome && window.chrome.webview) {
+      document.body.classList.add("has-titlebar");
+      updateWindowFrame();
+      const probe = () => {
+        if (enableTitlebar()) return;
+        chrome.probes += 1;
+        if (chrome.probes <= 40) {
+          window.setTimeout(probe, 100);
+        } else if (!chrome.ready) {
+          document.body.classList.remove("has-titlebar");
+          syncOverviewLayout();
+        }
+      };
+      probe();
+    }
+  }
+
   /* ------------------------------------------------------------------ polling */
   function renderOverviewNotice({ tone = "warn", kicker = "Connection", title, sub = "", detail = "", action = "" }) {
     const hero = $("#overview-hero");
-    if (hero) {
+    const heroBody = $("#overview-hero-body");
+    if (hero && heroBody) {
       const iconName = tone === "bad" ? "alert" : tone === "warn" ? "alert" : "power";
       hero.className = `overview-hero ov-hero-${tone}`;
-      hero.innerHTML = `
+      heroBody.innerHTML = `
         <div class="ov-hero-main">
           <div class="ov-hero-icon">${icon(iconName)}</div>
           <div class="ov-hero-copy">
@@ -2391,6 +2605,7 @@
   });
 
   applyView(readSavedView());
+  bootWindowChrome();
   setInterval(() => { refreshState(); }, 2000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) refreshState();

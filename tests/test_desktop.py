@@ -116,8 +116,80 @@ def wait_until(predicate, timeout: float = 2.0) -> bool:
 
 
 class DesktopTests(unittest.TestCase):
-    def test_version_is_2_4_0(self) -> None:
-        self.assertEqual(__version__, "2.4.0")
+    def test_version_is_2_4_1(self) -> None:
+        self.assertEqual(__version__, "2.4.1")
+
+    def test_custom_window_chrome_is_rounded_and_has_no_maximize(self) -> None:
+        html = (WEB / "index.html").read_text(encoding="utf-8")
+        js = (WEB / "app.js").read_text(encoding="utf-8")
+        css = (WEB / "app.css").read_text(encoding="utf-8")
+        py = (SRC / "couchhop" / "desktop.py").read_text(encoding="utf-8")
+
+        # Title bar exposes only minimize and close; no maximize/fullscreen path.
+        self.assertIn('id="win-min"', html)
+        self.assertIn('id="win-close"', html)
+        self.assertNotIn("win-max", html)
+        self.assertNotIn("win-max", js)
+        self.assertNotIn("toggle_maximize", js)
+        self.assertNotIn("toggle_maximize", py)
+        self.assertNotIn("toggleMaximizeWindow", js)
+        self.assertNotIn("is-maximized", js)
+        self.assertNotIn("is-maximized", css)
+        self.assertNotIn("_prepare_maximize", py)
+        self.assertNotIn("move_window", py)
+        public_bridge = sorted(name for name in vars(desktop.WindowChromeBridge) if not name.startswith("_"))
+        self.assertEqual(
+            public_bridge,
+            ["begin_drag", "begin_resize", "close_window", "get_window_state", "minimize_window"],
+        )
+
+        # Rounded corners replace the chamfered window frame on both layers.
+        self.assertIn('<rect class="frame-edge" id="frame-edge"', html)
+        self.assertNotIn("<polyline", html)
+        self.assertIn("--frame-radius: 18px;", css)
+        self.assertNotIn("--frame-cut", css)
+        titlebar_block = css.split("body.has-titlebar .titlebar {", 1)[1].split("}", 1)[0]
+        self.assertNotIn("clip-path", titlebar_block)
+        self.assertIn("border-radius: var(--frame-radius) var(--frame-radius) 0 0;", css)
+        self.assertIn('edge.setAttribute("rx"', js)
+        self.assertIn("_FRAME_RADIUS_CSS = 18.0", py)
+        self.assertIn("_apply_rounded_region", py)
+        self.assertIn("CreateRoundRectRgn", py)
+        self.assertNotIn("CreatePolygonRgn", py)
+        self.assertNotIn("_apply_chamfer_region", py)
+        # Region + SVG own the rounded outline; DWM corner rounding/border are off
+        # so no second dark rim appears outside the SVG arc.
+        self.assertIn("(33, 1)", py)  # DWMWCP_DONOTROUND
+        self.assertIn("(34, 0xFFFFFFFE)", py)  # DWMWA_COLOR_NONE
+        self.assertNotIn("0x003C202A", py)
+        self.assertIn("MaximizeBox = False", py)
+        self.assertIn("FormWindowState.Maximized", py)
+
+        # In-page brand is hidden when the desktop title bar is active.
+        self.assertIn("body.has-titlebar .brand { display: none; }", css)
+        self.assertIn('class="titlebar-brand"', html)
+        self.assertIn("OPENCODE CONTROL CENTER", html)
+
+        # Status pills + view switch dock into the hero; bell sits bottom-right.
+        self.assertIn('id="overview-hero-body"', html)
+        self.assertIn('id="overview-hero-dock"', html)
+        self.assertIn('id="overview-bell-slot"', html)
+        self.assertIn('class="overview-bottom"', html)
+        self.assertIn("overview-hero-dock", js)
+        self.assertIn("overview-hero-body", js)
+        self.assertIn("overview-bell-slot", js)
+        self.assertIn("syncOverviewLayout", js)
+        self.assertIn('body.has-titlebar[data-view="simple"] .topbar { display: none; }', css)
+        self.assertIn(".ov-hero-dock", css)
+        self.assertIn(".overview-bell-slot", css)
+        self.assertNotIn(".ov-status", css)
+        self.assertNotIn(".ov-status", js)
+        self.assertNotIn("Simple view — overview", html)
+        self.assertNotIn("Simple view — overview", js)
+
+        # App-wide scrollbars stay hidden while panes remain scrollable.
+        self.assertIn("* { scrollbar-width: none; -ms-overflow-style: none; }", css)
+        self.assertIn("*::-webkit-scrollbar { width: 0; height: 0; display: none; }", css)
 
     def test_brand_assets_exist_and_match_web_bundle(self) -> None:
         for name in (

@@ -11,6 +11,7 @@ or quit the app from any thread.
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import shutil
@@ -476,6 +477,452 @@ class DesktopController:
         self._spawn_worker("couchhop-tray-quit", self.request_quit)
 
 
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+_USER32_LOCK = threading.Lock()
+_USER32: Any = None
+_GDI32_LOCK = threading.Lock()
+_GDI32: Any = None
+_FRAME_RADIUS_CSS = 18.0
+
+_WM_NCLBUTTONDOWN = 0x00A1
+_HTCAPTION = 2
+_SW_MINIMIZE = 6
+
+
+def _user32() -> Any:
+    """Load user32 once with explicit signatures so 64-bit handles stay intact."""
+    global _USER32
+    if sys.platform != "win32":
+        return None
+    if _USER32 is not None:
+        return _USER32
+    with _USER32_LOCK:
+        if _USER32 is not None:
+            return _USER32
+        try:
+            api = ctypes.WinDLL("user32", use_last_error=True)
+        except Exception:
+            return None
+        signatures: tuple[tuple[str, list[Any], Any], ...] = (
+            ("GetWindowRect", [ctypes.c_void_p, ctypes.POINTER(_RECT)], ctypes.c_int),
+            ("GetDpiForWindow", [ctypes.c_void_p], ctypes.c_uint),
+            ("IsZoomed", [ctypes.c_void_p], ctypes.c_int),
+            ("IsIconic", [ctypes.c_void_p], ctypes.c_int),
+            ("IsWindowVisible", [ctypes.c_void_p], ctypes.c_int),
+            ("ShowWindow", [ctypes.c_void_p, ctypes.c_int], ctypes.c_int),
+            ("SetWindowRgn", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int], ctypes.c_int),
+            ("ReleaseCapture", [], ctypes.c_int),
+            ("GetCursorPos", [ctypes.POINTER(_POINT)], ctypes.c_int),
+            ("SendMessageW", [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t], ctypes.c_ssize_t),
+            ("PostMessageW", [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t], ctypes.c_int),
+        )
+        for name, argtypes, restype in signatures:
+            func = getattr(api, name, None)
+            if func is None:
+                continue
+            try:
+                func.argtypes = argtypes
+                func.restype = restype
+            except Exception:
+                pass
+        _USER32 = api
+    return _USER32
+
+
+def _gdi32() -> Any:
+    """Load gdi32 once with explicit signatures for rounded window regions."""
+    global _GDI32
+    if sys.platform != "win32":
+        return None
+    if _GDI32 is not None:
+        return _GDI32
+    with _GDI32_LOCK:
+        if _GDI32 is not None:
+            return _GDI32
+        try:
+            api = ctypes.WinDLL("gdi32", use_last_error=True)
+        except Exception:
+            return None
+        signatures: tuple[tuple[str, list[Any], Any], ...] = (
+            ("CreateRoundRectRgn", [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_void_p),
+            ("DeleteObject", [ctypes.c_void_p], ctypes.c_int),
+        )
+        for name, argtypes, restype in signatures:
+            func = getattr(api, name, None)
+            if func is None:
+                continue
+            try:
+                func.argtypes = argtypes
+                func.restype = restype
+            except Exception:
+                pass
+        _GDI32 = api
+    return _GDI32
+
+
+def _apply_rounded_region(hwnd: int, width: int, height: int, scale: float) -> bool:
+    """Clip the top-level window to the same rounded outline as the SVG frame.
+
+    SetWindowRgn shapes the real window (not a layered/transparent surface), so
+    the rounded corners are genuinely transparent without touching WebView2
+    compositing. The region is refreshed whenever the form resizes.
+    """
+    if not hwnd or width < 32 or height < 32 or sys.platform != "win32":
+        return False
+    user32 = _user32()
+    gdi32 = _gdi32()
+    if user32 is None or gdi32 is None:
+        return False
+    setter = getattr(user32, "SetWindowRgn", None)
+    creator = getattr(gdi32, "CreateRoundRectRgn", None)
+    if setter is None or creator is None:
+        return False
+    radius = max(1, int(round(_FRAME_RADIUS_CSS * float(scale or 1.0))))
+    radius = min(radius, width // 2, height // 2)
+    diameter = radius * 2
+    region = creator(0, 0, width + 1, height + 1, diameter, diameter)
+    if not region:
+        return False
+    if setter(ctypes.c_void_p(hwnd), ctypes.c_void_p(region), 1):
+        return True
+    try:
+        gdi32.DeleteObject(ctypes.c_void_p(region))
+    except Exception:
+        pass
+    return False
+
+
+def _window_handle(window: Any) -> int:
+    if window is None:
+        return 0
+    try:
+        native = getattr(window, "native", None)
+        handle = getattr(native, "Handle", None)
+        if handle is None:
+            return 0
+        to_int64 = getattr(handle, "ToInt64", None)
+        if callable(to_int64):
+            return int(to_int64())
+        return int(handle)
+    except Exception:
+        return 0
+
+
+def _window_scale(hwnd: int) -> float:
+    user32 = _user32()
+    if not hwnd or user32 is None:
+        return 1.0
+    getter = getattr(user32, "GetDpiForWindow", None)
+    if getter is None:
+        return 1.0
+    try:
+        scale = float(getter(ctypes.c_void_p(hwnd))) / 96.0
+        if 0.5 <= scale <= 4.0:
+            return scale
+    except Exception:
+        pass
+    return 1.0
+
+
+def _style_window_chrome(hwnd: int) -> None:
+    """Tune Win11 DWM attributes for the dark frameless window.
+
+    The exact rounded silhouette comes from ``SetWindowRgn`` and the in-app SVG
+    frame. DWM's own corner rounding and 1px border are suppressed here because
+    they follow a different radius and paint a dark rim outside the SVG arc.
+    """
+    if not hwnd or sys.platform != "win32":
+        return
+    try:
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        setter = dwmapi.DwmSetWindowAttribute
+        setter.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+        setter.restype = ctypes.c_long
+        # 20: dark mode. 33: DWMWCP_DONOTROUND. 34: DWMWA_COLOR_NONE.
+        for attribute, value in ((20, 1), (33, 1), (34, 0xFFFFFFFE)):
+            data = ctypes.c_int(value)
+            setter(ctypes.c_void_p(hwnd), attribute, ctypes.byref(data), ctypes.sizeof(data))
+    except Exception:
+        pass
+
+
+class WindowChromeBridge:
+    """JS API backing CouchHop's custom frameless title bar and resize edges.
+
+    Public methods are exposed by pywebview as ``window.pywebview.api.<name>``.
+    Drag and edge resizing use native Win32 move/size loops so the window stays
+    smooth, snaps like a normal Windows app, and respects the minimum size.
+    """
+
+    _RESIZE_CODES = {
+        "n": 12,
+        "s": 15,
+        "e": 11,
+        "w": 10,
+        "nw": 13,
+        "ne": 14,
+        "sw": 16,
+        "se": 17,
+    }
+
+    def __init__(self, window: Any = None, controller: DesktopController | None = None) -> None:
+        self._window = window
+        self._controller = controller
+        self._lock = threading.RLock()
+        self._styled_hwnd = 0
+        self._hooked_hwnd = 0
+        self._resize_handler = None
+        self._normalizing = False
+
+    def _bind(self, window: Any, controller: DesktopController | None = None) -> None:
+        with self._lock:
+            self._window = window
+            self._controller = controller
+            self._styled_hwnd = 0
+            self._hooked_hwnd = 0
+            self._resize_handler = None
+            self._normalizing = False
+
+    def _window_ref(self) -> Any:
+        with self._lock:
+            return self._window
+
+    def _hwnd(self) -> int:
+        return _window_handle(self._window_ref())
+
+    def _ensure_native(self, window: Any, hwnd: int) -> None:
+        """One-time native setup: DWM chrome, rounded region, and no maximize.
+
+        The window region follows the form's Resize event so the rounded corners
+        stay clipped while dragging an edge. MaximizeBox is disabled and any
+        maximize attempt (Win+Up, snap-to-top, system menu) is reverted so the
+        app cannot enter fullscreen/maximized mode.
+        """
+        if not hwnd:
+            return
+        with self._lock:
+            done = self._styled_hwnd == hwnd and self._hooked_hwnd == hwnd
+        if done:
+            return
+        _style_window_chrome(hwnd)
+        native = getattr(window, "native", None) if window is not None else None
+        invoke = getattr(native, "Invoke", None)
+        if not callable(invoke):
+            with self._lock:
+                self._styled_hwnd = hwnd
+            return
+        bridge = self
+
+        def _setup() -> None:
+            try:
+                from System import EventHandler  # type: ignore[import-not-found]
+                from System.Windows.Forms import FormWindowState  # type: ignore[import-not-found]
+            except Exception:
+                return
+            try:
+                native.MaximizeBox = False
+                native.MinimizeBox = True
+            except Exception:
+                pass
+            with bridge._lock:
+                already = bridge._hooked_hwnd == hwnd
+            if not already:
+
+                def _on_resize(sender: Any, args: Any) -> None:
+                    try:
+                        state = native.WindowState
+                        if state == FormWindowState.Maximized:
+                            if not bridge._normalizing:
+                                bridge._normalizing = True
+                                try:
+                                    native.WindowState = FormWindowState.Normal
+                                finally:
+                                    bridge._normalizing = False
+                            return
+                        if state == FormWindowState.Minimized:
+                            return
+                        _apply_rounded_region(
+                            hwnd,
+                            int(native.Width),
+                            int(native.Height),
+                            _window_scale(hwnd),
+                        )
+                    except Exception:
+                        pass
+
+                handler = EventHandler(_on_resize)
+                try:
+                    native.Resize += handler
+                except Exception:
+                    return
+                with bridge._lock:
+                    bridge._resize_handler = handler
+                    bridge._hooked_hwnd = hwnd
+
+            try:
+                state = native.WindowState
+                if state != FormWindowState.Minimized:
+                    _apply_rounded_region(
+                        hwnd,
+                        int(native.Width),
+                        int(native.Height),
+                        _window_scale(hwnd),
+                    )
+            except Exception:
+                pass
+
+        try:
+            from System import Func, Type  # type: ignore[import-not-found]
+
+            invoke(Func[Type](_setup))
+            with self._lock:
+                self._styled_hwnd = hwnd
+        except Exception:
+            pass
+
+    def _state(self) -> dict[str, Any]:
+        hwnd = self._hwnd()
+        window = self._window_ref()
+        user32 = _user32()
+        scale = _window_scale(hwnd) if hwnd else 1.0
+        state: dict[str, Any] = {
+            "ok": False,
+            "x": 0,
+            "y": 0,
+            "width": 0,
+            "height": 0,
+            "scale": round(scale, 4),
+            "maximized": False,
+            "minimized": False,
+            "visible": False,
+        }
+        if hwnd and user32 is not None:
+            self._ensure_native(window, hwnd)
+            state["ok"] = True
+            rect = _RECT()
+            try:
+                if user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rect)):
+                    state["x"] = int(round(rect.left / scale))
+                    state["y"] = int(round(rect.top / scale))
+                    state["width"] = int(round((rect.right - rect.left) / scale))
+                    state["height"] = int(round((rect.bottom - rect.top) / scale))
+                state["maximized"] = bool(user32.IsZoomed(ctypes.c_void_p(hwnd)))
+                state["minimized"] = bool(user32.IsIconic(ctypes.c_void_p(hwnd)))
+                state["visible"] = bool(user32.IsWindowVisible(ctypes.c_void_p(hwnd)))
+            except Exception:
+                pass
+        elif window is not None:
+            state["ok"] = hasattr(window, "minimize")
+        return state
+
+    # ------------------------------------------------------------------ js API
+    def get_window_state(self) -> dict[str, Any]:
+        return self._state()
+
+    def minimize_window(self) -> dict[str, Any]:
+        window = self._window_ref()
+        hwnd = self._hwnd()
+        ok = False
+        if window is not None:
+            try:
+                window.minimize()
+                ok = True
+            except Exception:
+                ok = False
+        if not ok and hwnd:
+            user32 = _user32()
+            if user32 is not None:
+                try:
+                    user32.ShowWindow(ctypes.c_void_p(hwnd), _SW_MINIMIZE)
+                    ok = True
+                except Exception:
+                    ok = False
+        return {"ok": ok}
+
+    def close_window(self) -> dict[str, Any]:
+        window = self._window_ref()
+        if window is None:
+            return {"ok": False}
+        try:
+            # Window.destroy() runs pywebview's closing event, so the controller's
+            # close-to-tray decision (hide vs. really close) still applies.
+            window.destroy()
+            return {"ok": True}
+        except Exception:
+            hwnd = self._hwnd()
+            user32 = _user32()
+            if hwnd and user32 is not None:
+                try:
+                    user32.PostMessageW(ctypes.c_void_p(hwnd), 0x0010, ctypes.c_size_t(0), ctypes.c_ssize_t(0))
+                    return {"ok": True}
+                except Exception:
+                    pass
+            return {"ok": False}
+
+    def begin_drag(self) -> dict[str, Any]:
+        return self._native_loop(_HTCAPTION)
+
+    def begin_resize(self, edge: str) -> dict[str, Any]:
+        code = self._RESIZE_CODES.get(str(edge or "").strip().lower())
+        if code is None:
+            return {"ok": False}
+        return self._native_loop(code)
+
+    # ------------------------------------------------------------------ native loops
+    def _native_loop(self, hit_code: int) -> dict[str, Any]:
+        if sys.platform != "win32":
+            return {"ok": False}
+        window = self._window_ref()
+        hwnd = self._hwnd()
+        user32 = _user32()
+        if window is None or not hwnd or user32 is None:
+            return {"ok": False}
+        self._ensure_native(window, hwnd)
+        native = getattr(window, "native", None)
+        invoke = getattr(native, "Invoke", None)
+        if not callable(invoke):
+            return {"ok": False}
+
+        def _start() -> None:
+            try:
+                point = _POINT()
+                lparam = 0
+                if user32.GetCursorPos(ctypes.byref(point)):
+                    lparam = ((point.y & 0xFFFF) << 16) | (point.x & 0xFFFF)
+                user32.ReleaseCapture()
+                user32.SendMessageW(
+                    ctypes.c_void_p(hwnd),
+                    _WM_NCLBUTTONDOWN,
+                    ctypes.c_size_t(hit_code),
+                    ctypes.c_ssize_t(lparam),
+                )
+            except Exception:
+                pass
+
+        try:
+            # pythonnet is already loaded by pywebview's WinForms backend. Running
+            # the hit-test message on the form thread gives the OS native move and
+            # resize loops, including Aero snap and the WinForms minimum size.
+            from System import Func, Type  # type: ignore[import-not-found]
+
+            invoke(Func[Type](_start))
+            return {"ok": True}
+        except Exception:
+            return {"ok": False}
+
+
 def _run_webview(
     url: str,
     *,
@@ -491,6 +938,7 @@ def _run_webview(
 
     closed = threading.Event()
     shown = threading.Event()
+    bridge = WindowChromeBridge()
     try:
         window = webview.create_window(
             WINDOW_TITLE,
@@ -499,11 +947,14 @@ def _run_webview(
             height=WINDOW_HEIGHT,
             min_size=(MIN_WIDTH, MIN_HEIGHT),
             resizable=True,
+            frameless=True,
+            easy_drag=False,
             hidden=bool(hidden),
             background_color=BACKGROUND,
             text_select=True,
             zoomable=False,
             confirm_close=False,
+            js_api=bridge,
         )
     except Exception:
         if controller is not None:
@@ -513,6 +964,7 @@ def _run_webview(
         if controller is not None:
             controller.mark_window_closed()
         return False
+    bridge._bind(window, controller)
 
     if controller is not None:
         controller.mode = "webview"
