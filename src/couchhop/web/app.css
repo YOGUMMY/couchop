@@ -63,7 +63,6 @@
   --radius: 14px;
   --radius-sm: 10px;
   --titlebar-h: 42px;
-  --frame-radius: 18px;
   --ease: cubic-bezier(0.22, 0.8, 0.3, 1);
 }
 
@@ -169,12 +168,6 @@ body.has-titlebar .window-frame {
   pointer-events: none;
   overflow: visible;
 }
-.frame-edge {
-  fill: none;
-  stroke: #57467e;
-  stroke-width: 1.2;
-  stroke-linejoin: miter;
-}
 .frame-accent {
   stroke: var(--accent-hi);
   stroke-width: 2;
@@ -197,7 +190,8 @@ body.has-titlebar .titlebar {
     radial-gradient(520px 96px at 20% 0%, rgba(155, 116, 255, 0.16), transparent 72%),
     linear-gradient(180deg, #241b37 0%, #191226 100%);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  border-radius: var(--frame-radius) var(--frame-radius) 0 0;
+  /* DWM clips the top-level window with its native anti-aliased corner arc;
+     keep the titlebar square inside that clip so no second CSS arc halos. */
   user-select: none;
   -webkit-user-select: none;
   touch-action: none;

@@ -492,9 +492,6 @@ class _POINT(ctypes.Structure):
 
 _USER32_LOCK = threading.Lock()
 _USER32: Any = None
-_GDI32_LOCK = threading.Lock()
-_GDI32: Any = None
-_FRAME_RADIUS_CSS = 18.0
 
 _WM_NCLBUTTONDOWN = 0x00A1
 _HTCAPTION = 2
@@ -522,7 +519,6 @@ def _user32() -> Any:
             ("IsIconic", [ctypes.c_void_p], ctypes.c_int),
             ("IsWindowVisible", [ctypes.c_void_p], ctypes.c_int),
             ("ShowWindow", [ctypes.c_void_p, ctypes.c_int], ctypes.c_int),
-            ("SetWindowRgn", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int], ctypes.c_int),
             ("ReleaseCapture", [], ctypes.c_int),
             ("GetCursorPos", [ctypes.POINTER(_POINT)], ctypes.c_int),
             ("SendMessageW", [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t], ctypes.c_ssize_t),
@@ -539,69 +535,6 @@ def _user32() -> Any:
                 pass
         _USER32 = api
     return _USER32
-
-
-def _gdi32() -> Any:
-    """Load gdi32 once with explicit signatures for rounded window regions."""
-    global _GDI32
-    if sys.platform != "win32":
-        return None
-    if _GDI32 is not None:
-        return _GDI32
-    with _GDI32_LOCK:
-        if _GDI32 is not None:
-            return _GDI32
-        try:
-            api = ctypes.WinDLL("gdi32", use_last_error=True)
-        except Exception:
-            return None
-        signatures: tuple[tuple[str, list[Any], Any], ...] = (
-            ("CreateRoundRectRgn", [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int], ctypes.c_void_p),
-            ("DeleteObject", [ctypes.c_void_p], ctypes.c_int),
-        )
-        for name, argtypes, restype in signatures:
-            func = getattr(api, name, None)
-            if func is None:
-                continue
-            try:
-                func.argtypes = argtypes
-                func.restype = restype
-            except Exception:
-                pass
-        _GDI32 = api
-    return _GDI32
-
-
-def _apply_rounded_region(hwnd: int, width: int, height: int, scale: float) -> bool:
-    """Clip the top-level window to the same rounded outline as the SVG frame.
-
-    SetWindowRgn shapes the real window (not a layered/transparent surface), so
-    the rounded corners are genuinely transparent without touching WebView2
-    compositing. The region is refreshed whenever the form resizes.
-    """
-    if not hwnd or width < 32 or height < 32 or sys.platform != "win32":
-        return False
-    user32 = _user32()
-    gdi32 = _gdi32()
-    if user32 is None or gdi32 is None:
-        return False
-    setter = getattr(user32, "SetWindowRgn", None)
-    creator = getattr(gdi32, "CreateRoundRectRgn", None)
-    if setter is None or creator is None:
-        return False
-    radius = max(1, int(round(_FRAME_RADIUS_CSS * float(scale or 1.0))))
-    radius = min(radius, width // 2, height // 2)
-    diameter = radius * 2
-    region = creator(0, 0, width + 1, height + 1, diameter, diameter)
-    if not region:
-        return False
-    if setter(ctypes.c_void_p(hwnd), ctypes.c_void_p(region), 1):
-        return True
-    try:
-        gdi32.DeleteObject(ctypes.c_void_p(region))
-    except Exception:
-        pass
-    return False
 
 
 def _window_handle(window: Any) -> int:
@@ -639,14 +572,15 @@ def _window_scale(hwnd: int) -> float:
 def _style_window_chrome(hwnd: int) -> None:
     """Tune Win11 DWM attributes for the dark frameless window.
 
-    The exact rounded silhouette comes from ``SetWindowRgn`` and the in-app SVG
-    frame. DWM's own corner rounding and 1px border are suppressed here because
-    they follow a different radius and paint a dark rim outside the SVG arc.
-
-    pywebview's dark-theme init turns on Mica (``DWMWA_SYSTEMBACKDROP_TYPE=2``),
-    which fills the full window rectangle behind the region cutout with the
-    WinUI backdrop colour (``#202020`` dark / ``#F3F3F3`` light).  Turning the
-    system backdrop off keeps the cut corners genuinely transparent.
+    Corners use Windows 11's native DWM rounding (``DWMWCP_ROUND``) with no
+    window region, so the compositor clips every corner with anti-aliased alpha
+    transparency and no 1px border rim.  pywebview's dark-theme init turns on
+    Mica (``DWMWA_SYSTEMBACKDROP_TYPE=2``), which fills the full window
+    rectangle behind the rounded corners with the WinUI backdrop colour
+    (``#202020`` dark / ``#F3F3F3`` light); turning the system backdrop off
+    keeps the transparent corner cutouts clear.  These attributes are
+    re-asserted on resize and Windows theme changes because pywebview may
+    re-enable Mica when the theme flips.
     """
     if not hwnd or sys.platform != "win32":
         return
@@ -655,9 +589,10 @@ def _style_window_chrome(hwnd: int) -> None:
         setter = dwmapi.DwmSetWindowAttribute
         setter.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
         setter.restype = ctypes.c_long
-        # 20: dark mode. 33: DWMWCP_DONOTROUND. 34: DWMWA_COLOR_NONE.
+        # 20: dark mode. 33: DWMWCP_ROUND (native anti-aliased corners).
+        # 34: DWMWA_COLOR_NONE (no system border rim).
         # 38: DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_NONE (no Mica corner fill).
-        for attribute, value in ((20, 1), (33, 1), (34, 0xFFFFFFFE), (38, 1)):
+        for attribute, value in ((20, 1), (33, 2), (34, 0xFFFFFFFE), (38, 1)):
             data = ctypes.c_int(value)
             setter(ctypes.c_void_p(hwnd), attribute, ctypes.byref(data), ctypes.sizeof(data))
     except Exception:
@@ -711,12 +646,13 @@ class WindowChromeBridge:
         return _window_handle(self._window_ref())
 
     def _ensure_native(self, window: Any, hwnd: int) -> None:
-        """One-time native setup: DWM chrome, rounded region, and no maximize.
+        """One-time native setup: DWM chrome, native rounded corners, no maximize.
 
-        The window region follows the form's Resize event so the rounded corners
-        stay clipped while dragging an edge. MaximizeBox is disabled and any
-        maximize attempt (Win+Up, snap-to-top, system menu) is reverted so the
-        app cannot enter fullscreen/maximized mode.
+        DWM owns the anti-aliased rounded outline, so chrome attributes are
+        re-asserted on the form's Resize event instead of rebuilding a window
+        region. MaximizeBox is disabled and any maximize attempt (Win+Up,
+        snap-to-top, system menu) is reverted so the app cannot enter
+        fullscreen/maximized mode.
         """
         if not hwnd:
             return
@@ -764,12 +700,6 @@ class WindowChromeBridge:
                         if state == FormWindowState.Minimized:
                             return
                         _style_window_chrome(hwnd)
-                        _apply_rounded_region(
-                            hwnd,
-                            int(native.Width),
-                            int(native.Height),
-                            _window_scale(hwnd),
-                        )
                     except Exception:
                         pass
 
@@ -799,12 +729,6 @@ class WindowChromeBridge:
                 state = native.WindowState
                 if state != FormWindowState.Minimized:
                     _style_window_chrome(hwnd)
-                    _apply_rounded_region(
-                        hwnd,
-                        int(native.Width),
-                        int(native.Height),
-                        _window_scale(hwnd),
-                    )
             except Exception:
                 pass
 

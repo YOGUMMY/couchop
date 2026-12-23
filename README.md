@@ -44,7 +44,8 @@ Get-Content .\CouchHop.exe.sha256
 ### v2.4.3
 
 - **CouchHop logo now appears in Microsoft Edge downloads.** The 16–128px icon frames are stored as uncompressed 32-bit BMP/DIB entries while the 256px frame stays PNG, so Edge's fileicon service renders the purple CouchHop mark in the downloads page and flyout instead of the generic executable icon. Chrome and Explorer rendering are unchanged.
-- **Everything from v2.4.2 preserved.** Truly transparent rounded corners, no maximize, custom title bar, docked Overview controls, tray and background running, notifications, startup, recovery, and OpenCode wiring/state are untouched.
+- **Smooth, genuinely transparent rounded corners.** The window no longer uses a `SetWindowRgn` cutout or an SVG outline stroke, which produced stair-stepped arcs and a visible rim. CouchHop now uses Windows 11's native DWM corner rounding (`DWMWCP_ROUND`) with the system border and Mica backdrop disabled, so all four corners are anti-aliased alpha cutouts with no edge line. The title bar stays square inside the DWM clip to avoid a second CSS arc, and the violet accent lines start clear of the curve.
+- **Everything from v2.4.2 preserved.** No maximize, custom title bar, docked Overview controls, tray and background running, notifications, startup, recovery, and OpenCode wiring/state are untouched.
 - **Quality:** 210 tests pass; rebuilt standalone `CouchHop.exe` with Windows version metadata (`2.4.3`).
 
 ### v2.4.2

@@ -143,24 +143,32 @@ class DesktopTests(unittest.TestCase):
             ["begin_drag", "begin_resize", "close_window", "get_window_state", "minimize_window"],
         )
 
-        # Rounded corners replace the chamfered window frame on both layers.
-        self.assertIn('<rect class="frame-edge" id="frame-edge"', html)
+        # Rounded corners are owned by Windows 11's native DWM compositor:
+        # anti-aliased alpha clipping with no window region, no outline/rim, and
+        # no duplicate SVG/CSS radius that could leave a halo inside the clip.
+        self.assertNotIn("frame-edge", html)
+        self.assertNotIn("frame-edge", css)
+        self.assertNotIn("frame-edge", js)
         self.assertNotIn("<polyline", html)
-        self.assertIn("--frame-radius: 18px;", css)
+        self.assertNotIn("--frame-radius", css)
         self.assertNotIn("--frame-cut", css)
         titlebar_block = css.split("body.has-titlebar .titlebar {", 1)[1].split("}", 1)[0]
         self.assertNotIn("clip-path", titlebar_block)
-        self.assertIn("border-radius: var(--frame-radius) var(--frame-radius) 0 0;", css)
-        self.assertIn('edge.setAttribute("rx"', js)
-        self.assertIn("_FRAME_RADIUS_CSS = 18.0", py)
-        self.assertIn("_apply_rounded_region", py)
-        self.assertIn("CreateRoundRectRgn", py)
+        self.assertNotIn("border-radius", titlebar_block)
+        self.assertIn('id="frame-accent-top"', html)
+        self.assertIn('id="frame-accent-left"', html)
+        self.assertNotIn('edge.setAttribute("rx"', js)
+        self.assertIn("const corner = 8;", js)
+        self.assertNotIn("_FRAME_RADIUS_CSS", py)
+        self.assertNotIn("_apply_rounded_region", py)
+        self.assertNotIn("CreateRoundRectRgn", py)
+        self.assertNotIn("SetWindowRgn", py)
         self.assertNotIn("CreatePolygonRgn", py)
         self.assertNotIn("_apply_chamfer_region", py)
-        # Region + SVG own the rounded outline; DWM corner rounding/border are off
-        # so no second dark rim appears outside the SVG arc, and the Mica system
-        # backdrop is disabled so the region cutout is not filled with #202020.
-        self.assertIn("(33, 1)", py)  # DWMWCP_DONOTROUND
+        # DWM owns the native rounded outline and suppresses the 1px border rim;
+        # the Mica system backdrop is off so transparent corners stay clear.
+        self.assertIn("(33, 2)", py)  # DWMWCP_ROUND
+        self.assertNotIn("(33, 1)", py)
         self.assertIn("(34, 0xFFFFFFFE)", py)  # DWMWA_COLOR_NONE
         self.assertIn("(38, 1)", py)  # DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_NONE
         self.assertNotIn("0x003C202A", py)

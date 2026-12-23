@@ -2309,31 +2309,22 @@
   }
 
   function updateWindowFrame() {
-    const edge = $("#frame-edge");
     const accentTop = $("#frame-accent-top");
     const accentLeft = $("#frame-accent-left");
-    if (!edge || !accentTop || !accentLeft) return;
-    const w = Math.max(200, window.innerWidth || 0);
-    const h = Math.max(200, window.innerHeight || 0);
-    const inset = 1.25;
-    const radius = 18;
-    const rx = Math.max(1, radius - inset);
-    edge.setAttribute("x", inset.toFixed(2));
-    edge.setAttribute("y", inset.toFixed(2));
-    edge.setAttribute("width", Math.max(1, w - inset * 2).toFixed(2));
-    edge.setAttribute("height", Math.max(1, h - inset * 2).toFixed(2));
-    edge.setAttribute("rx", rx.toFixed(2));
-    edge.setAttribute("ry", rx.toFixed(2));
-    const topStart = inset + radius + 3;
-    accentTop.setAttribute("x1", topStart.toFixed(2));
-    accentTop.setAttribute("y1", (inset + 1).toFixed(2));
-    accentTop.setAttribute("x2", (topStart + 128).toFixed(2));
-    accentTop.setAttribute("y2", (inset + 1).toFixed(2));
-    const leftStart = inset + radius + 3;
-    accentLeft.setAttribute("x1", (inset + 1).toFixed(2));
-    accentLeft.setAttribute("y1", leftStart.toFixed(2));
-    accentLeft.setAttribute("x2", (inset + 1).toFixed(2));
-    accentLeft.setAttribute("y2", (leftStart + 82).toFixed(2));
+    if (!accentTop || !accentLeft) return;
+    // DWM owns the native 8px anti-aliased corner clip. Start both accent
+    // lines clear of that curve so nothing paints an outline or rim.
+    const inset = 2;
+    const corner = 8;
+    const start = inset + corner + 2;
+    accentTop.setAttribute("x1", start.toFixed(2));
+    accentTop.setAttribute("y1", inset.toFixed(2));
+    accentTop.setAttribute("x2", (start + 128).toFixed(2));
+    accentTop.setAttribute("y2", inset.toFixed(2));
+    accentLeft.setAttribute("x1", inset.toFixed(2));
+    accentLeft.setAttribute("y1", start.toFixed(2));
+    accentLeft.setAttribute("x2", inset.toFixed(2));
+    accentLeft.setAttribute("y2", (start + 82).toFixed(2));
   }
 
   function enableTitlebar() {
@@ -2345,8 +2336,8 @@
     document.body.classList.add("has-titlebar");
     syncOverviewLayout();
     updateWindowFrame();
-    // First bridge call lets Python apply the rounded window region and lock
-    // the native form against maximizing.
+    // First bridge call lets Python apply the native DWM rounded chrome and
+    // lock the form against maximizing.
     try {
       const pending = api.get_window_state();
       if (pending && typeof pending.catch === "function") pending.catch(() => {});
