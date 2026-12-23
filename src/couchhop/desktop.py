@@ -642,6 +642,11 @@ def _style_window_chrome(hwnd: int) -> None:
     The exact rounded silhouette comes from ``SetWindowRgn`` and the in-app SVG
     frame. DWM's own corner rounding and 1px border are suppressed here because
     they follow a different radius and paint a dark rim outside the SVG arc.
+
+    pywebview's dark-theme init turns on Mica (``DWMWA_SYSTEMBACKDROP_TYPE=2``),
+    which fills the full window rectangle behind the region cutout with the
+    WinUI backdrop colour (``#202020`` dark / ``#F3F3F3`` light).  Turning the
+    system backdrop off keeps the cut corners genuinely transparent.
     """
     if not hwnd or sys.platform != "win32":
         return
@@ -651,7 +656,8 @@ def _style_window_chrome(hwnd: int) -> None:
         setter.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
         setter.restype = ctypes.c_long
         # 20: dark mode. 33: DWMWCP_DONOTROUND. 34: DWMWA_COLOR_NONE.
-        for attribute, value in ((20, 1), (33, 1), (34, 0xFFFFFFFE)):
+        # 38: DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_NONE (no Mica corner fill).
+        for attribute, value in ((20, 1), (33, 1), (34, 0xFFFFFFFE), (38, 1)):
             data = ctypes.c_int(value)
             setter(ctypes.c_void_p(hwnd), attribute, ctypes.byref(data), ctypes.sizeof(data))
     except Exception:
@@ -684,6 +690,7 @@ class WindowChromeBridge:
         self._styled_hwnd = 0
         self._hooked_hwnd = 0
         self._resize_handler = None
+        self._theme_handler = None
         self._normalizing = False
 
     def _bind(self, window: Any, controller: DesktopController | None = None) -> None:
@@ -693,6 +700,7 @@ class WindowChromeBridge:
             self._styled_hwnd = 0
             self._hooked_hwnd = 0
             self._resize_handler = None
+            self._theme_handler = None
             self._normalizing = False
 
     def _window_ref(self) -> Any:
@@ -736,6 +744,8 @@ class WindowChromeBridge:
                 native.MinimizeBox = True
             except Exception:
                 pass
+            # Override pywebview's dark-theme Mica backdrop on the UI thread too.
+            _style_window_chrome(hwnd)
             with bridge._lock:
                 already = bridge._hooked_hwnd == hwnd
             if not already:
@@ -753,6 +763,7 @@ class WindowChromeBridge:
                             return
                         if state == FormWindowState.Minimized:
                             return
+                        _style_window_chrome(hwnd)
                         _apply_rounded_region(
                             hwnd,
                             int(native.Width),
@@ -770,10 +781,24 @@ class WindowChromeBridge:
                 with bridge._lock:
                     bridge._resize_handler = handler
                     bridge._hooked_hwnd = hwnd
+                # pywebview re-enables Mica when Windows flips light/dark theme;
+                # re-assert our chrome attributes after its handler runs.
+                try:
+                    from Microsoft.Win32 import SystemEvents  # type: ignore[import-not-found]
+
+                    def _on_preferences_changed(sender: Any, args: Any) -> None:
+                        _style_window_chrome(hwnd)
+
+                    SystemEvents.UserPreferenceChanged += _on_preferences_changed
+                    with bridge._lock:
+                        bridge._theme_handler = _on_preferences_changed
+                except Exception:
+                    pass
 
             try:
                 state = native.WindowState
                 if state != FormWindowState.Minimized:
+                    _style_window_chrome(hwnd)
                     _apply_rounded_region(
                         hwnd,
                         int(native.Width),

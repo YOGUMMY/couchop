@@ -116,8 +116,8 @@ def wait_until(predicate, timeout: float = 2.0) -> bool:
 
 
 class DesktopTests(unittest.TestCase):
-    def test_version_is_2_4_1(self) -> None:
-        self.assertEqual(__version__, "2.4.1")
+    def test_version_is_2_4_2(self) -> None:
+        self.assertEqual(__version__, "2.4.2")
 
     def test_custom_window_chrome_is_rounded_and_has_no_maximize(self) -> None:
         html = (WEB / "index.html").read_text(encoding="utf-8")
@@ -158,10 +158,13 @@ class DesktopTests(unittest.TestCase):
         self.assertNotIn("CreatePolygonRgn", py)
         self.assertNotIn("_apply_chamfer_region", py)
         # Region + SVG own the rounded outline; DWM corner rounding/border are off
-        # so no second dark rim appears outside the SVG arc.
+        # so no second dark rim appears outside the SVG arc, and the Mica system
+        # backdrop is disabled so the region cutout is not filled with #202020.
         self.assertIn("(33, 1)", py)  # DWMWCP_DONOTROUND
         self.assertIn("(34, 0xFFFFFFFE)", py)  # DWMWA_COLOR_NONE
+        self.assertIn("(38, 1)", py)  # DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_NONE
         self.assertNotIn("0x003C202A", py)
+        self.assertNotIn("(38, 2)", py)
         self.assertIn("MaximizeBox = False", py)
         self.assertIn("FormWindowState.Maximized", py)
 
