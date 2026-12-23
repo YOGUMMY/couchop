@@ -1,4 +1,4 @@
-"""Console-free launcher for CouchHop on Windows (double-click or run with pythonw)."""
+"""Console-free desktop launcher for CouchHop on Windows (double-click or run with pythonw)."""
 from __future__ import annotations
 
 import sys

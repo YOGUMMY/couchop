@@ -219,6 +219,42 @@ class AppFreeLimitTests(TempEnvTestCase):
         self.assertEqual(rec["resolved_at"], 0.0)
         self.assertGreater(rec["last_seen"], now)
 
+    def test_forked_child_with_free_limit_is_marked_non_forkable(self) -> None:
+        self._add_chat("ses_parent0001", "Original")
+        self._add_chat("ses_child0001", "Original (fork #1)", fork_session_id="ses_parent0001")
+        self.app.on_free_limit(
+            "ses_child0001",
+            3600000,
+            source="db",
+            live=True,
+            model="opencode/demo#max",
+            created_ms=int(time.time() * 1000),
+        )
+        rec = self.app.state.data["sessions"]["ses_child0001"]
+        self.assertTrue(rec["is_fork"])
+        self.assertEqual(rec["fork_of"], "ses_parent0001")
+        self.assertEqual(rec["fork_attempts"], 2)
+
+        # A later error on the resolved fork reopens it without re-enabling forks.
+        with self.app.state_lock:
+            rec["status"] = "resolved"
+            rec["attempts"] = 2
+            rec["resolved_at"] = time.time()
+            self.app.state.save()
+        self.app.on_free_limit(
+            "ses_child0001",
+            3600000,
+            source="db",
+            live=True,
+            model="opencode/demo#max",
+            created_ms=int((time.time() + 2) * 1000),
+        )
+        rec = self.app.state.data["sessions"]["ses_child0001"]
+        self.assertEqual(rec["status"], "blocked")
+        self.assertEqual(rec["attempts"], 0)
+        self.assertEqual(rec["fork_attempts"], 2)
+        self.assertTrue(rec["is_fork"])
+
     def test_log_error_for_resolved_session_reopens(self) -> None:
         self._add_chat("ses_resolved2")
         now = time.time()

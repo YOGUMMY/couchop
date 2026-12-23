@@ -134,10 +134,10 @@ body.busy .btn[data-action] { pointer-events: none; opacity: 0.55; }
 
 .brand { display: flex; align-items: center; gap: 13px; min-width: 0; }
 .brand-mark {
-  width: 44px;
-  height: 44px;
-  flex: 0 0 44px;
-  filter: drop-shadow(0 6px 16px rgba(242, 179, 24, 0.22));
+  width: 46px;
+  height: 46px;
+  flex: 0 0 46px;
+  filter: drop-shadow(0 6px 16px rgba(242, 179, 24, 0.24));
 }
 .brand-mark svg { display: block; width: 100%; height: 100%; }
 .brand-copy { min-width: 0; }

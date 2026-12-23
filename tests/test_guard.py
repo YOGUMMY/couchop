@@ -4,7 +4,7 @@ from __future__ import annotations
 import time
 import unittest
 
-from tests.support import TempEnvTestCase, model_json
+from tests.support import TempEnvTestCase, add_session, create_opencode_db, model_json
 
 
 class GuardTests(TempEnvTestCase):
@@ -226,6 +226,90 @@ class GuardTests(TempEnvTestCase):
         self.assertEqual(guard["state"], "backoff")
         self.assertGreater(guard["backoff_until"], time.time() + 50)
         self.assertIn("two fork attempts", guard["last_note"].lower())
+
+    def test_forked_chat_is_paused_without_forking_again(self) -> None:
+        self._session(
+            sid="ses_forkchild1",
+            is_fork=True,
+            fork_of="ses_root00001",
+            attempts=2,
+            last_failure="free-limit",
+            fork_attempts=2,
+        )
+        self._write_state()
+        self.app.state.data["last_probe"] = {"ip": self.ip["value"], "verdict": "works", "at": time.time()}
+
+        self.guard._tick_locked()
+        guard = self.app.state.data["guard"]
+        self.assertEqual(self.resumes, [], "a forked chat must never be forked again")
+        self.assertEqual(guard["state"], "backoff")
+        self.assertGreater(guard["backoff_until"], time.time() + 50)
+        rec = self.app.state.data["sessions"]["ses_forkchild1"]
+        self.assertGreater(rec["next_attempt_at"], time.time() + 800)
+        self.assertIn("other chats", guard["last_note"].lower())
+
+    def test_forked_chat_without_tracked_fork_attempts_still_never_forks(self) -> None:
+        self._session(
+            sid="ses_forkchild2",
+            is_fork=True,
+            fork_of="ses_root00001",
+            attempts=2,
+            last_failure="free-limit",
+            fork_attempts=0,
+        )
+        self._write_state()
+        self.app.state.data["last_probe"] = {"ip": self.ip["value"], "verdict": "works", "at": time.time()}
+        self._resume_stub([
+            {"ok": True, "reason": "ok", "session_id": "ses_forkchild2", "forked": False, "note": "continue delivered"}
+        ])
+
+        self.guard._tick_locked()
+        self.assertEqual(self.resumes, [("ses_forkchild2", False)])
+
+    def test_stuck_session_cooldown_moves_on_to_other_blocked_chats(self) -> None:
+        now = time.time()
+        self._session(sid="ses_stuck00001", attempts=4, last_failure="free-limit", fork_attempts=2, last_seen=now - 20)
+        self._session(sid="ses_next000002", last_seen=now - 10, last_failure="free-limit")
+        self._write_state()
+        self.app.state.data["last_probe"] = {"ip": self.ip["value"], "verdict": "works", "at": now}
+        self._resume_stub([
+            {"ok": True, "reason": "ok", "session_id": "ses_next000002", "forked": False, "note": "continue delivered"}
+        ])
+
+        self.guard._tick_locked()
+        self.assertEqual(self.resumes, [])
+        self.assertIn("two fork attempts", self.app.state.data["guard"]["last_note"].lower())
+        self.assertGreater(self.app.state.data["sessions"]["ses_stuck00001"]["next_attempt_at"], now + 800)
+
+        # Once the global cooldown ends, the other due chat is handled instead of the stuck one.
+        self.app.state.data["guard"]["backoff_until"] = 0.0
+        self.guard._tick_locked()
+        self.assertEqual(self.resumes, [("ses_next000002", False)])
+
+    def test_guard_backfills_fork_lineage_for_legacy_session_records(self) -> None:
+        con = create_opencode_db(self.db_path)
+        self.addCleanup(con.close)
+        add_session(con, "ses_legacyroot1", "Original", model=model_json())
+        add_session(con, "ses_legacychild", "Original (fork #1)", model=model_json(), fork_session_id="ses_legacyroot1")
+        self._session(
+            sid="ses_legacychild",
+            title="Original (fork #1)",
+            model="opencode/demo#max",
+            attempts=1,
+            fork_attempts=0,
+        )
+        self._write_state()
+        self.app.state.data["last_probe"] = {"ip": self.ip["value"], "verdict": "works", "at": time.time()}
+        self._resume_stub([
+            {"ok": True, "reason": "ok", "session_id": "ses_legacychild", "forked": False, "note": "continue delivered"}
+        ])
+
+        self.guard._tick_locked()
+        rec = self.app.state.data["sessions"]["ses_legacychild"]
+        self.assertTrue(rec["is_fork"])
+        self.assertEqual(rec["fork_of"], "ses_legacyroot1")
+        self.assertEqual(rec["fork_attempts"], 2)
+        self.assertEqual(self.resumes, [("ses_legacychild", False)])
 
     def test_resume_free_limit_without_probe_burns_and_hops(self) -> None:
         self.app.settings.update({"probe_before_resume": False})

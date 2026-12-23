@@ -520,6 +520,8 @@ class CouchHopApp:
         back_at = (base_ms + retry) / 1000.0 if retry > 0 else next_utc_midnight(now)
         title = str(info.get("title") or "").strip() or sid
         model_str = model or str(info.get("model") or "") or self.opencode.model_for_session(sid)
+        fork_parent = str(info.get("fork_session_id") or "").strip()
+        is_fork = bool(fork_parent)
         new_session = False
         duplicate = False
         with self.state_lock:
@@ -536,7 +538,9 @@ class CouchHopApp:
                     "first_seen": now,
                     "last_seen": now,
                     "attempts": 0,
-                    "fork_attempts": 0,
+                    "fork_attempts": 2 if is_fork else 0,
+                    "is_fork": is_fork,
+                    "fork_of": fork_parent,
                     "status": "blocked",
                     "last_failure": "free-limit",
                     "note": "Free usage limit reached",
@@ -563,6 +567,12 @@ class CouchHopApp:
                     rec["directory"] = info.get("directory") or rec.get("directory") or ""
                     if model_str:
                         rec["model"] = model_str
+                    if fork_parent or rec.get("is_fork"):
+                        # Forks are a one-generation handoff: never let a forked
+                        # chat create another generation of forks.
+                        rec["is_fork"] = True
+                        rec["fork_of"] = fork_parent or rec.get("fork_of") or ""
+                        rec["fork_attempts"] = max(int(rec.get("fork_attempts") or 0), 2)
                     rec["last_seen"] = now
                     rec["retry_after_ms"] = retry
                     rec["back_at"] = back_at
@@ -571,7 +581,7 @@ class CouchHopApp:
                     if rec.get("status") == "resolved":
                         rec["status"] = "blocked"
                         rec["attempts"] = 0
-                        rec["fork_attempts"] = 0
+                        rec["fork_attempts"] = 2 if rec.get("is_fork") else 0
                         rec["resolved_at"] = 0.0
                         rec["handoff_to"] = ""
                         rec["next_attempt_at"] = now
@@ -602,6 +612,7 @@ class CouchHopApp:
             info = self.opencode.session_info(sid)
             if not info:
                 return {"ok": False, "reason": "error", "note": "Session was not found in OpenCode's database.", "session_id": sid, "forked": False}
+            fork_parent = str(info.get("fork_session_id") or "").strip()
             rec = {
                 "id": sid,
                 "title": info.get("title") or sid,
@@ -610,7 +621,9 @@ class CouchHopApp:
                 "first_seen": time.time(),
                 "last_seen": time.time(),
                 "attempts": 0,
-                "fork_attempts": 0,
+                "fork_attempts": 2 if fork_parent else 0,
+                "is_fork": bool(fork_parent),
+                "fork_of": fork_parent,
                 "status": "blocked",
                 "last_failure": "",
                 "note": "",

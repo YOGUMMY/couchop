@@ -1,48 +1,31 @@
-# CouchHop v2.0.0
+# CouchHop v2.1.0
 
-**CouchHop** is a local-only control center for keeping OpenCode 2.6.x sessions moving when a free-tier usage limit hits. It routes OpenCode through a local proxy, watches OpenCode's database and log for free-limit errors, rotates to a fresh egress IP, checks quota with a fresh archived probe chat, and resumes or forks blocked chats.
+![CouchHop — OpenCode control center for Windows](assets/banner.png)
 
-Version 2 is a ground-up rewrite of [openhop / couchhop v1.5](https://github.com/YOGUMMY/couchop/releases/tag/v1.5): a Python 3.14 standard-library backend, a vanilla HTML/CSS/JS local UI in the same warm dark-amber visual language, and a much safer relationship with OpenCode's configuration.
+**CouchHop** is a native Windows desktop app that keeps OpenCode 2.6.x sessions moving when a free-tier usage limit hits. It runs a local proxy, watches OpenCode's database and log for free-limit errors, rotates to a fresh egress IP, checks quota with a fresh archived probe chat, and resumes or forks blocked chats — all from a chamfered amber-and-graphite control center with its own app window and icon.
 
-> **Coexistence first:** CouchHop starts with protection **off**, never edits `service.json` at startup, and uses different ports from old openhop. Old openhop can keep running on `127.0.0.1:41987` while CouchHop is on `localhost:42817` / `42828`. Nothing is taken over until you explicitly confirm it in the UI.
+![Version](https://img.shields.io/badge/version-2.1.0-f2b318)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-151619)
+[![License](https://img.shields.io/badge/license-MIT-151619)](LICENSE)
 
----
+![CouchHop desktop app on Windows](assets/screenshot.png)
 
-## What changed in v2
-
-| Area | v1.5 (old openhop lineage) | v2.0.0 CouchHop |
-| --- | --- | --- |
-| Runtime | C++20 GUI/CLI + Python/PyInstaller copies | One Python package, standard library only, plus static web UI |
-| UI | Native window | Local browser control center at `127.0.0.1:42817` |
-| Proxy port | `127.0.0.1:41987` | `127.0.0.1:42828` (new default, no port collision) |
-| Data folder | `%LOCALAPPDATA%\couchhop` | `%LOCALAPPDATA%\CouchHop`, override with `COUCHHOP_HOME` |
-| Egress choices | WARP proxy + Tor bundled | WARP, Tor SOCKS5 + NEWNYM, Custom HTTP/SOCKS5, Direct (diagnostics) |
-| Detection | Log tail | OpenCode SQLite (read-only) + log tail; uses `retryAfterMs` for accurate reset times |
-| Probe | Shared test chat | Brand-new archived `CouchHop probe` chat per egress, cleaned up afterwards |
-| Stale blocked chat | Retry / wait | Resume, then automatic `--fork` handoff after repeated stale limits |
-| Config safety | Rewrites OpenCode wiring directly | Explicit confirmation, timestamped backups, redacted status, restore action |
-| Web/API security | Local process | Token-authenticated, same-origin POST checks, strict CSP, no external assets or telemetry |
-| Packaging | Prebuilt Windows binaries in repo | Source-only; run with Python 3.14 or install with `pip install .` |
-
-Git history and tags `v1.1`–`v1.5` are preserved. The old `cpp/`, `python/`, and `assets/` trees were removed from `main` in v2 because the rewrite replaces them.
+> **Coexistence first:** CouchHop starts with protection **off**, never edits `service.json` at startup, and uses different ports from old openhop. Old openhop can keep running on `127.0.0.1:41987` while CouchHop uses `127.0.0.1:42817` / `42828`. Nothing is taken over until you explicitly confirm it in the app.
 
 ---
 
-## Requirements
+## Download and run
 
-- **Windows 10/11** (primary target; filesystem discovery has POSIX fallbacks, but Windows is what is tested and supported).
-- **Python 3.11 or newer** on `PATH` (developed and tested on **Python 3.14.6**). No third-party Python packages are needed to run CouchHop.
-- **OpenCode Desktop / CLI 2.6.x** for detection, probe, resume, fork, and launch features. CouchHop reads `opencode.db` and `opencode.log`, and runs `opencode-cli` for recovery actions.
-- **Cloudflare WARP** (`warp-cli.exe`) with a registered client for the **WARP** lane. CouchHop can switch WARP into proxy mode on `127.0.0.1:40000` when needed.
-- Optional **Tor** with SOCKS5 on `127.0.0.1:9050` and control port on `127.0.0.1:9051` (control port must accept empty/null `AUTHENTICATE`).
-- Optional **HTTP/HTTPS/SOCKS5 custom proxy** with optional username/password.
-- A modern browser for the UI.
+The Windows desktop app is a single executable: **`CouchHop.exe`** (no Python install needed). It bundles the UI, local proxy, OpenCode integration, and the native window host.
 
-`curl.exe` is **not** required in v2; IP checks use Python's `urllib`.
+- **Run it:** double-click `CouchHop.exe` in the project folder (or `dist\CouchHop.exe` after a build). The **CouchHop** window opens with the chamfer couch-and-arrow icon; the local API and proxy run in the background behind it.
+- **Build it:** double-click **`build-app.cmd`** (or run it from a terminal). It checks for `pywebview` + `pyinstaller`, installs them into the active Python if missing, builds with PyInstaller, and copies the finished executable to `CouchHop.exe` in the project folder.
+- **Already running?** Launching `CouchHop.exe` again opens another desktop window attached to the existing backend instead of starting a second proxy.
+- **No window?** Run `CouchHop.exe --headless` (or `--no-window` / `--no-browser`) to run only the local API, proxy, watcher, and guard.
 
----
+`CouchHop.exe`, `dist/`, `build/`, and `*.spec` are build outputs and are not committed to git.
 
-## Quick start
+### Run from source
 
 From this folder:
 
@@ -50,25 +33,25 @@ From this folder:
 couchhop.cmd
 ```
 
-or, to run without a console window:
+or, without a console window:
 
 ```bat
 pyw -3 launch.pyw
 ```
 
-The UI opens at **http://127.0.0.1:42817/**. You can also double-click `launch.pyw` on Windows if `.pyw` files are associated with `pythonw`.
-
-Optional editable install:
+Both open the native desktop window. Optional editable install:
 
 ```bat
 py -3 -m pip install -e .
-couchhop
+couchhop-app
 ```
+
+`pip install -e .` installs `pywebview>=6.2,<7` for the native window. If `pywebview` is not installed, CouchHop falls back to a chromeless Microsoft Edge / Google Chrome `--app` window so it still behaves like a desktop app rather than a browser tab. If neither is available, use `--headless` and open the local URL yourself.
 
 ### Command line
 
 ```text
-couchhop [--ui-port PORT] [--proxy-port PORT] [--no-browser] [--home DIR] [--version]
+couchhop [--ui-port PORT] [--proxy-port PORT] [--headless | --no-window | --no-browser] [--home DIR] [--version]
 ```
 
 Environment overrides:
@@ -78,7 +61,8 @@ Environment overrides:
 | `COUCHHOP_HOME` | Override CouchHop's data folder (default `%LOCALAPPDATA%\CouchHop`) |
 | `COUCHHOP_UI_PORT` | Override UI port (default `42817`) |
 | `COUCHHOP_PROXY_PORT` | Override local proxy port (default `42828`) |
-| `COUCHHOP_NO_BROWSER` | Set to any value to skip opening the browser |
+| `COUCHHOP_NO_BROWSER` | Legacy alias for headless mode (no desktop window) |
+| `COUCHHOP_ICON` | Override the window icon path (`.ico`) |
 | `COUCHHOP_SERVICE_JSON` | Override OpenCode `service.json` path |
 | `COUCHHOP_OPENCODE_DB` / `OPENCODE_DB` | Override OpenCode SQLite database path |
 | `COUCHHOP_OPENCODE_LOG` / `OPENCODE_LOG` | Override OpenCode log path |
@@ -87,16 +71,58 @@ Environment overrides:
 | `COUCHHOP_WARP_CLI` | Override `warp-cli.exe` path |
 | `COUCHHOP_TOR_EXE` | Override `tor.exe` path |
 
-If the requested UI port is already occupied by another CouchHop instance, the launcher simply opens that instance. Otherwise CouchHop picks nearby free ports, so a busy `42817`/`42828` does not crash startup.
+If the requested UI port is already occupied by another CouchHop instance, the launcher attaches a new desktop window to that instance (or exits quietly in headless mode). Otherwise CouchHop picks nearby free ports, so a busy `42817`/`42828` does not crash startup.
+
+---
+
+## What changed in v2.1.0
+
+| Area | v2.0.0 | v2.1.0 |
+| --- | --- | --- |
+| Interface | Browser tab at `http://127.0.0.1:42817` | Native desktop app window (`CouchHop.exe`, pywebview / Edge WebView2, chromeless app-window fallback) |
+| Branding | Generic feather icon in the web UI | Chamfered amber couch-and-arrow badge in the executable icon, window/taskbar icon, header brand, and page favicon |
+| Guard forks | A fork that hit the limit again could fork its own child repeatedly | One-generation fork handoff only: forks never fork again; stuck sessions are paused ~15 minutes so other chats recover; 60s guard cooldown |
+| Recovery queue | Legacy records had no fork lineage | Fork lineage backfilled from OpenCode's `session_v2.fork_session_id` on the first guard tick |
+| Packaging | Source-only web app | Single-file Windows desktop executable via `build-app.cmd`; `--headless` still available for server/proxy-only use |
+| Tests | 95 | 109 (fork-lineage/cooldown regressions + desktop/icon/CLI tests) |
+
+### What changed in v2.0.0
+
+| Area | v1.5 (old openhop lineage) | v2.x CouchHop |
+| --- | --- | --- |
+| Runtime | C++20 GUI/CLI + Python/PyInstaller copies | One Python package plus static local UI hosted in a desktop window |
+| Proxy port | `127.0.0.1:41987` | `127.0.0.1:42828` (new default, no port collision) |
+| Data folder | `%LOCALAPPDATA%\couchhop` | `%LOCALAPPDATA%\CouchHop`, override with `COUCHHOP_HOME` |
+| Egress choices | WARP proxy + Tor bundled | WARP, Tor SOCKS5 + NEWNYM, Custom HTTP/SOCKS5, Direct (diagnostics) |
+| Detection | Log tail | OpenCode SQLite (read-only) + log tail; uses `retryAfterMs` for accurate reset times |
+| Probe | Shared test chat | Brand-new archived `CouchHop probe` chat per egress, cleaned up afterwards |
+| Stale blocked chat | Retry / wait | Resume, then one-generation `--fork` handoff after repeated stale limits |
+| Config safety | Rewrites OpenCode wiring directly | Explicit confirmation, timestamped backups, redacted status, restore action |
+| API security | Local process | Token-authenticated, same-origin POST checks, strict CSP, no external assets or telemetry |
+
+Git history and tags `v1.1`–`v1.5` are preserved. The old v1.5 `cpp/`, `python/`, and `assets/` trees were removed from `main` in v2.0.0; v2.1.0 adds fresh brand assets under `assets/` (logo, icons, README banner, and screenshot).
+
+---
+
+## Requirements
+
+- **Windows 10/11** (primary target; filesystem discovery has POSIX fallbacks, but Windows is what is tested and supported).
+- **`CouchHop.exe`** needs nothing else. Running from source needs **Python 3.11 or newer** on `PATH` (developed and tested on **Python 3.14.6**). The backend uses the standard library; the native window uses **`pywebview>=6.2,<7`** with the **Microsoft Edge WebView2 Runtime** (included with Windows 11 and current Windows 10; without `pywebview`, CouchHop falls back to a chromeless Edge/Chrome `--app` window).
+- **OpenCode Desktop / CLI 2.6.x** for detection, probe, resume, fork, and launch features. CouchHop reads `opencode.db` and `opencode.log`, and runs `opencode-cli` for recovery actions.
+- **Cloudflare WARP** (`warp-cli.exe`) with a registered client for the **WARP** lane. CouchHop can switch WARP into proxy mode on `127.0.0.1:40000` when needed.
+- Optional **Tor** with SOCKS5 on `127.0.0.1:9050` and control port on `127.0.0.1:9051` (control port must accept empty/null `AUTHENTICATE`).
+- Optional **HTTP/HTTPS/SOCKS5 custom proxy** with optional username/password.
+
+`curl.exe` is **not** required in v2; IP checks use Python's `urllib`.
 
 ---
 
 ## First run and taking over safely
 
-1. Start CouchHop. It starts the local proxy, watcher, and guard, checks the current egress IP, and scans recent OpenCode history.
+1. Start CouchHop (`CouchHop.exe` or `couchhop.cmd`). It opens the desktop window and starts the local proxy, watcher, and guard in the background, checks the current egress IP, and scans recent OpenCode history.
 2. **Protection is off by default.** Startup never stops old openhop and never changes `service.json`.
 3. If OpenCode still points at old openhop's proxy, the top bar shows **OTHER PROXY** and Diagnostics shows the redacted proxy URL (credentials are never displayed).
-4. When you are ready, press **Fix everything**, **Turn protection on**, or **Wire to CouchHop**. The UI explains exactly what will happen and asks for confirmation.
+4. When you are ready, press **Fix everything**, **Turn protection on**, or **Wire to CouchHop**. The app explains exactly what will happen and asks for confirmation.
 5. On confirmation CouchHop:
    - backs up `service.json` to `%LOCALAPPDATA%\CouchHop\backups\service-<timestamp>-<ms>.json` (12 newest kept);
    - sets `HTTPS_PROXY`, `HTTP_PROXY`, `https_proxy`, `http_proxy` to `http://127.0.0.1:<proxy_port>` and `NO_PROXY`/`no_proxy` to `127.0.0.1,localhost,::1`, preserving all other keys and the service password;
@@ -126,10 +152,10 @@ Egress IP checks go through the local proxy to `https://www.cloudflare.com/cdn-c
 
 ### Detection: SQLite + log
 
-`CouchHopWatcher` monitors OpenCode without modifying its database or log:
+`OpenCodeWatcher` monitors OpenCode without modifying its database or log:
 
 - Opens `opencode.db` in SQLite **read-only** mode (`mode=ro`).
-- On startup, scans the last two hours of assistant messages for recovery context using `session_v2` and `session_message`, then tracks new rows by `seq`. History-scan findings are surfaced for manual action but never treated as a live limit and never burn the current IP.
+- On startup, scans the last two hours of assistant messages for recovery context using `session_v2` and `session_message`, then tracks new rows by `seq`. History-scan findings are surfaced as blocked history but never treated as a live limit and never burn the current IP.
 - Polls new messages every ~2 seconds and detects `provider.free-limit` / free-limit errors, reading `retryAfterMs` (or `retry_after_ms`) to compute the accurate reset time. If no retry value exists, the fallback is the next **00:05 UTC** (conservative daily reset margin).
 - Tails `opencode.log` from its current end for free-limit lines with a session ID, supplementing the database.
 - Ignores archived sessions, CouchHop's own probe chats, old openhop probe chats (`IP test`, `openhop` IP-test folders), stale errors for already-resolved sessions, and errors from chats already handed off via fork.
@@ -147,11 +173,13 @@ The guard wakes when the watcher sees a live free-limit error, on a 2-second tic
    - **Inconclusive:** logs a warning and tries the real session directly.
    - Probe chats are excluded from recovery and deleted after the test by default (`probe_cleanup`). Probe output is kept in `probe/last_probe.log`.
 5. **Resume or fork:** runs `opencode-cli run --format json --session <sid> [--fork] --model <model> continue` with proxy environment variables injected, and verifies delivery by looking for the new user message in SQLite. Output is kept in `resume/`.
-   - If the egress probe worked, the IP is not burned when an old chat still reports a free limit. After two unsuccessful direct resume attempts, CouchHop automatically hands the chat off to a forked chat. A fork that still hits the limit on a working egress does not burn the IP; after two fork attempts the session cools down for 60 seconds instead of being retried forever.
+   - If the egress probe worked, the IP is not burned when an old chat still reports a free limit. After two unsuccessful direct resume attempts, CouchHop automatically hands the chat off to a forked chat (`--fork`).
+   - **Fork handoff is one generation only.** A forked chat is tagged with `is_fork` / `fork_of` when it is created (and legacy queue records are backfilled from `session_v2.fork_session_id`). A forked chat that still reports the limit is never forked again: it is retried at most twice, then paused for ~15 minutes with a note so other blocked chats can recover.
+   - An original chat that is still blocked after two fork attempts is also paused for ~15 minutes, and the guard enters a 60-second cooldown instead of hammering the same chat.
    - If no working probe exists and resume reports a free limit, the current IP is burned until that session's reset time (or next 00:05 UTC) and the guard hops.
 6. **Other errors:** schedules a retry and keeps watching.
 
-Manual controls in the UI:
+Manual controls in the app:
 
 - **Hop now:** WARP/Tor only; a manual hop tries up to two rotations and rejects an unchanged or already-burned IP.
 - **Test quota:** runs a fresh probe chat on demand and updates the probe/burn state.
@@ -160,9 +188,9 @@ Manual controls in the UI:
 
 ---
 
-## The UI
+## The desktop app and UI
 
-Warm dark amber (`#f2b318`), graphite (`#151619` / `#1d1f23`), cream (`#ecebe4`), Inter + Bahnschrift, chamfered panels, and status pills — all served locally with no CDN or external fonts.
+Warm dark amber (`#f2b318`), graphite (`#151619` / `#1d1f23`), cream (`#ecebe4`), Inter + Bahnschrift, chamfered panels, and status pills — all served locally with no CDN or external fonts, inside a **1320×900** native app window (minimum 1020×680, dark `#151619` background, resizable, no browser chrome). The header and window/taskbar icon use the chamfered couch-and-arrow badge; the footer reads **Local only · Desktop app**.
 
 - **Protection** — master switch, lane selector, current egress IP with WARP metadata, Hop now / Test quota / Check IP.
 - **Guard** — blocked count, quick toggles (Auto-resume, Probe first, Auto-hop), current state, next action, last tick, spent-IP streak, last probe, Nudge guard / Settings.
@@ -189,6 +217,7 @@ Default folder: **`%LOCALAPPDATA%\CouchHop`** (override `COUCHHOP_HOME`).
 | `backups/` | `service-<timestamp>-<ms>.json` copies of OpenCode `service.json` (12 newest; sensitive) |
 | `probe/` | `last_probe.log` from the newest fresh quota probe |
 | `resume/` | Per-attempt `opencode-cli run` output logs for resumes/forks |
+| `window-profile/` | Isolated profile used only by the chromeless Edge/Chrome fallback window |
 
 Settings keys and defaults:
 
@@ -217,8 +246,8 @@ State housekeeping: expired burn entries are pruned, finished sessions older tha
 
 ## Security and privacy
 
-- **Local bind only:** UI/API listens on `127.0.0.1:42817`; proxy listens on `127.0.0.1:42828`.
-- **Per-process UI token:** a random 32-character token is generated each start, embedded in the page's `couchhop-token` meta tag, and required as `X-CouchHop-Token` for every `/api/*` endpoint except `/api/health`. The token changes on restart, so stale tabs show a reload prompt.
+- **Local bind only:** UI/API listens on `127.0.0.1:42817`; proxy listens on `127.0.0.1:42828`. The desktop window is just a local WebView2/app-window view onto that same token-authenticated API — there is no remote content.
+- **Per-process UI token:** a random 32-character token is generated each start, embedded in the page's `couchhop-token` meta tag, and required as `X-CouchHop-Token` for every `/api/*` endpoint except `/api/health`. The token changes on restart, so stale windows/tabs show a reload prompt.
 - **POST protection:** rejects cross-origin `Origin` headers, requires the header token, limits POST bodies to 64 KiB, and requires a JSON object.
 - **Strict headers:** `Content-Security-Policy` with no inline scripts/styles and no external resources, plus `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
 - **No telemetry** and no external UI assets/fonts. The only outbound requests are the egress IP checks and whatever OpenCode sends through the proxy.
@@ -230,13 +259,13 @@ State housekeeping: expired burn entries are pruned, finished sessions older tha
 
 ## Tests
 
-The suite covers URL parsing/redaction, settings persistence/validation, proxy tunneling and upstream SOCKS5/HTTP authentication, WARP/Tor/custom/direct lane logic, SQLite/log watchers, full guard state transitions, probe/resume/fork handoff, `service.json` wiring/backups/restoration, and server auth/CSP/endpoints using temporary environments and local fake servers — no real WARP, Tor, or OpenCode needed.
+The suite covers URL parsing/redaction, settings persistence/validation, proxy tunneling and upstream SOCKS5/HTTP authentication, WARP/Tor/custom/direct lane logic, SQLite/log watchers, full guard state transitions (including fork-lineage and cooldown regressions), probe/resume/fork handoff, `service.json` wiring/backups/restoration, server auth/CSP/endpoints, and the desktop host/icon/CLI defaults — using temporary environments and local fake servers; no real WARP, Tor, or OpenCode needed.
 
 ```bat
 py -3 -m unittest discover -s tests -t .
 ```
 
-Expected: **95 tests pass** (about 40 seconds on Windows).
+Expected: **109 tests pass** (about 40 seconds on Windows).
 
 ---
 
@@ -244,15 +273,25 @@ Expected: **95 tests pass** (about 40 seconds on Windows).
 
 ```text
 CouchHop/
+  CouchHop.exe            Built desktop executable (gitignored)
+  build-app.cmd           One-step PyInstaller build for CouchHop.exe
   couchhop.cmd            Console launcher (py -3 or python)
-  launch.pyw              Console-free launcher (pythonw / double-click)
-  pyproject.toml          Optional packaging metadata, stdlib-only runtime
+  launch.pyw              Console-free desktop launcher (pythonw / double-click)
+  pyproject.toml          Packaging metadata; pywebview>=6.2,<7 for the native window
   README.md
   LICENSE                 MIT
+  assets/
+    couchhop.svg          Chamfer couch-and-arrow vector mark
+    couchhop.ico          Multi-size Windows icon (16–256)
+    couchhop.png          App icon raster
+    couchhop-512.png / couchhop-1024.png
+    screenshot.png        Live desktop window capture for README
+    banner.png            README promo banner
   src/couchhop/
-    __main__.py           CLI, port selection, existing-instance detection
-    app.py                Orchestration, burn list, probe/resume, snapshot
-    guard.py              Auto recovery state machine
+    __main__.py           Entry point: desktop window by default, attach-to-existing, headless mode
+    desktop.py            Native pywebview / Edge WebView2 window host + app-window fallback, icon lookup
+    app.py                Orchestration, burn list, probe/resume, fork lineage, snapshot
+    guard.py              Auto recovery state machine, fork-lineage backfill, cooldown scheduling
     watcher.py            Read-only SQLite + log watcher
     opencode.py           Discovery, service.json wiring/backups, probe/resume/fork/launch
     egress.py             WARP, Tor NEWNYM, custom proxy, direct, IP checks
@@ -263,12 +302,14 @@ CouchHop/
     paths.py              Discovery of CouchHop/OpenCode/WARP/Tor paths
     util.py               JSON/atomic writes, command runner, redaction, HTTP proxy GET
     web/
-      index.html          UI shell with CSP-compatible external assets
+      index.html          UI shell with CSP-compatible external assets + inline brand mark
       app.css             Warm dark-amber theme
       app.js              Vanilla JS UI (polling, confirmations, actions)
-      favicon.svg
+      favicon.svg         Chamfer couch-and-arrow favicon
+      couchhop.ico        Window/header icon bundled in the package
   tests/
     support.py            Temp env, OpenCode SQLite fixtures, fake servers
+    test_desktop.py       Desktop host, icon assets, CLI defaults, attach/headless behavior
     test_guard.py
     test_opencode.py
     test_proxy.py
@@ -279,25 +320,51 @@ CouchHop/
 
 ---
 
+## Building the Windows executable
+
+Use the helper:
+
+```bat
+build-app.cmd
+```
+
+It runs the equivalent of:
+
+```bat
+py -3 -m pip install "pywebview>=6.2,<7" pyinstaller
+py -3 -m PyInstaller --noconfirm --clean --onefile --windowed --name CouchHop ^
+  --icon "assets\couchhop.ico" --paths src ^
+  --add-data "assets;assets" --add-data "src\couchhop\web;couchhop\web" ^
+  --collect-all webview launch.pyw
+copy /y dist\CouchHop.exe CouchHop.exe
+```
+
+The result is a windowed, single-file `CouchHop.exe` with the chamfer icon embedded as its executable, taskbar, and window icon.
+
+---
+
 ## Troubleshooting
 
-- **UI shows OTHER PROXY:** expected when OpenCode still points at old openhop (`http://127.0.0.1:41987`). CouchHop leaves it alone until you confirm **Fix everything** / **Turn protection on** / **Wire to CouchHop**.
-- **WARP lane not ready:** check `warp-cli status` and `warp-cli settings`. CouchHop needs WARP connected in **WarpProxy** mode on the configured port (default 40000); **Repair WARP** in the UI tries to fix mode/protocol and reconnect.
+- **Window shows a browser tab instead of an app window:** install `pywebview` (`py -3 -m pip install "pywebview>=6.2,<7"`) and make sure Microsoft Edge WebView2 Runtime is installed. `CouchHop.exe` already bundles both pywebview and its WebView2 loader; without WebView2 it falls back to a chromeless Edge/Chrome `--app` window.
+- **Desktop window does not open:** check that Edge WebView2 Runtime or Edge/Chrome is installed, or run with `--headless` and open `http://127.0.0.1:42817/` manually. Startup errors are printed to the console when launched with `couchhop.cmd` / `python -m couchhop`.
+- **App shows OTHER PROXY:** expected when OpenCode still points at old openhop (`http://127.0.0.1:41987`). CouchHop leaves it alone until you confirm **Fix everything** / **Turn protection on** / **Wire to CouchHop**.
+- **WARP lane not ready:** check `warp-cli status` and `warp-cli settings`. CouchHop needs WARP connected in **WarpProxy** mode on the configured port (default 40000); **Repair WARP** in the app tries to fix mode/protocol and reconnect.
 - **Tor lane unavailable:** start Tor and confirm `127.0.0.1:9050` is listening. Hopping via Tor also needs control port `127.0.0.1:9051` with empty/null authentication enabled.
 - **Custom lane rejected:** enter a valid `http://`, `https://`, or `socks5://` URL in Settings or the Custom dialog before selecting it. Custom proxies cannot be auto-rotated.
 - **No model for a quota probe:** set **Probe model** in Settings (for example `opencode/deepseek-v4.1-flash-free#max`) or make sure OpenCode has recently run with `--model` so the CLI log contains one, or have a blocked session with a known model.
-- **Service restart failed after wiring:** the save and backup still succeeded. Restart OpenCode Desktop or its service manually; the UI reports this as a warning.
+- **Service restart failed after wiring:** the save and backup still succeeded. Restart OpenCode Desktop or its service manually; the app reports this as a warning.
 - **OpenCode not detected:** use **Launch OpenCode** or verify the CLI/Desktop/DB/log paths in Diagnostics. Paths can be overridden with the environment variables listed above.
-- **A stale tab says "Session token expired":** reload the page; each CouchHop start uses a new local token.
+- **A chat keeps hitting the free limit:** that usually means the current egress is spent. Check **Test quota** / **Hop now**, and watch the guard — forked chats are deliberately capped at one generation and paused ~15 minutes instead of spawning endless duplicates.
+- **A stale window says "Session token expired":** reload/close and reopen the window (or launch `CouchHop.exe` again); each CouchHop start uses a new local token.
 
 ---
 
 ## Versioning and publishing
 
-- Version: **2.0.0** in `src/couchhop/__init__.py` and `pyproject.toml`.
-- Git tag: **`v2.0.0`**.
-- The rewrite was published over the old v1.5 tree on `main` while preserving the repository's earlier commits and tags (`v1.1`–`v1.5`).
-- Never commit `%LOCALAPPDATA%\CouchHop`, `service.json`, backups, probe/resume logs, or proxy credentials.
+- Version: **2.1.0** in `src/couchhop/__init__.py` and `pyproject.toml`.
+- Git tag: **`v2.1.0`**.
+- The desktop app, branding, and fork-lineage fix were published over the v2.0.0 tree on `main` while preserving the repository's earlier commits and tags (`v1.1`–`v1.5`, `v2.0.0`).
+- Never commit `%LOCALAPPDATA%\CouchHop`, `service.json`, backups, probe/resume logs, proxy credentials, or local build outputs (`CouchHop.exe`, `dist/`, `build/`, `*.spec`).
 
 ## License
 

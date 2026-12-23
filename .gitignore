@@ -7,6 +7,8 @@ venv/
 *.egg-info/
 build/
 dist/
+*.spec
+/CouchHop.exe
 .pytest_cache/
 .coverage
 htmlcov/

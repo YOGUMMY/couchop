@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "couchhop"
-version = "2.0.0"
-description = "Local-only OpenCode control center for free-limit recovery and egress rotation"
+version = "2.1.0"
+description = "Desktop OpenCode control center for free-limit recovery and egress rotation"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -21,7 +21,10 @@ classifiers = [
   "Topic :: Internet :: Proxy Servers",
   "Topic :: Utilities",
 ]
-dependencies = []
+dependencies = ["pywebview>=6.2,<7"]
+
+[project.gui-scripts]
+couchhop-app = "couchhop.__main__:main"
 
 [project.scripts]
 couchhop = "couchhop.__main__:main"

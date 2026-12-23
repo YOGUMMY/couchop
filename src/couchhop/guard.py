@@ -189,6 +189,21 @@ class Guard:
         # 4. Resume, or fork when the old session stays blocked on a working IP.
         attempts = int(session.get("attempts") or 0)
         fork_attempts = int(session.get("fork_attempts") or 0)
+        is_fork = bool(session.get("is_fork") or session.get("fork_of"))
+        if "is_fork" not in session and sid:
+            # Backfill lineage once for records created before fork tracking.
+            info = app.opencode.session_info(sid)
+            fork_parent = str((info or {}).get("fork_session_id") or "").strip()
+            is_fork = bool(fork_parent)
+            with app.state_lock:
+                rec = app.state.data.get("sessions", {}).get(sid, {})
+                rec["is_fork"] = is_fork
+                if is_fork:
+                    rec["fork_of"] = fork_parent
+                    rec["fork_attempts"] = max(int(rec.get("fork_attempts") or 0), 2)
+                app.state.save()
+            if is_fork:
+                fork_attempts = max(fork_attempts, 2)
         working_probe = bool(
             settings.get("probe_before_resume", True)
             and probe_verdict == "works"
@@ -196,17 +211,30 @@ class Guard:
         )
         if working_probe and attempts >= 2 and fork_attempts >= 2:
             # Two fresh forks were made on a working egress and still reported
-            # a limit. Stop hammering the same chat; retry after a cool-down.
-            self._set_state("backoff", "Session still blocked after two fork attempts; cooling down", now + 60.0)
+            # a limit, or this chat is itself a fork. Stop hammering it and move
+            # its next attempt out so other blocked chats can still recover.
+            with app.state_lock:
+                rec = app.state.data.get("sessions", {}).get(sid, {})
+                rec["next_attempt_at"] = now + 900.0
+                if is_fork:
+                    rec["note"] = "Forked chat still hits the free limit; paused"
+                app.state.save()
+            note = (
+                "Forked chat is still blocked; cooling down and trying other chats"
+                if is_fork
+                else "Session still blocked after two fork attempts; cooling down"
+            )
+            self._set_state("backoff", note, now + 60.0)
             self._emit_throttled(
                 "warn",
                 "guard",
-                f"“{session.get('title') or sid}” is still blocked after two fork attempts; pausing for 60s.",
+                f"“{session.get('title') or sid}” is still blocked; pausing it so other chats can recover.",
                 60.0,
             )
             return
         use_fork = bool(
-            attempts >= 2
+            not is_fork
+            and attempts >= 2
             and session.get("last_failure") == "free-limit"
             and working_probe
             and fork_attempts < 2
