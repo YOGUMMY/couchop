@@ -1,4 +1,4 @@
-"""OpenCode integration: service.json wiring, CLI runs, probes, resume, and fork handoff."""
+"""OpenCode integration: service.json wiring, CLI runs, probes, resume, and fresh-chat handoff."""
 from __future__ import annotations
 
 import json
@@ -35,8 +35,150 @@ ALL_PROXY_KEYS = ("ALL_PROXY", "all_proxy")
 SERVICE_ENV_KEYS = PROXY_KEYS + NO_PROXY_KEYS
 PROBE_TITLE = "CouchHop probe"
 PROBE_MESSAGE = "Reply with exactly: OK"
+CONTINUED_SUFFIX = " · continued"
+_CONTINUATION_SUMMARY_MAX = 9000
+_CONTINUATION_MESSAGE_MAX = 600
+_CONTINUATION_REQUEST_MAX = 2000
+_CONTINUATION_MESSAGES_MAX = 10
+_CONTINUATION_PROMPT_MAX = 20000
 _SESSION_RE = re.compile(r"ses_[A-Za-z0-9]+")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_FORK_SUFFIX_RE = re.compile(r"\s*\(fork #\d+\)\s*$", re.IGNORECASE)
+_CONTINUED_SUFFIX_RE = re.compile(r"\s*(?:[·—–-]\s*)?continued\s*$", re.IGNORECASE)
+
+
+def continuation_title(title: str, max_len: int = 90) -> str:
+    """Derive a clean title for a fresh continuation chat."""
+    base = str(title or "").strip()
+    previous = None
+    while base and base != previous:
+        previous = base
+        base = _FORK_SUFFIX_RE.sub("", base).strip()
+        base = _CONTINUED_SUFFIX_RE.sub("", base).strip()
+    base = re.sub(r"\s+", " ", base).strip()
+    if not base:
+        base = "OpenCode chat"
+    budget = max(12, int(max_len) - len(CONTINUED_SUFFIX))
+    if len(base) > budget:
+        base = base[: max(1, budget - 1)].rstrip() + "…"
+    return f"{base}{CONTINUED_SUFFIX}"
+
+
+def _clean_chat_text(value: Any) -> str:
+    text = strip_ansi(str(value or ""))
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def _message_text(data: dict[str, Any]) -> str:
+    """Extract visible assistant/user text from an OpenCode message payload."""
+    content = data.get("content")
+    chunks: list[str] = []
+    if isinstance(content, str):
+        chunks.append(content)
+    elif isinstance(content, list):
+        for item in content:
+            if isinstance(item, str):
+                chunks.append(item)
+            elif isinstance(item, dict):
+                if item.get("type") in (None, "", "text", "output_text"):
+                    text = item.get("text")
+                    if isinstance(text, str) and text.strip():
+                        chunks.append(text)
+    if not chunks and isinstance(data.get("text"), str):
+        chunks.append(data["text"])
+    return _clean_chat_text("\n".join(chunks))
+
+
+def _one_line_excerpt(text: str, limit: int = 220) -> str:
+    cleaned = " ".join(_clean_chat_text(text).split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _is_continue_prompt(text: str) -> bool:
+    return _clean_chat_text(text).strip().lower() in ("continue", "continue.", "continue...", "continue…")
+
+
+def _trim_block(text: str, limit: int, marker: str = "\n… [truncated]") -> str:
+    value = str(text or "").strip()
+    if len(value) <= limit:
+        return value
+    return value[: max(1, int(limit) - len(marker))].rstrip() + marker
+
+
+def build_continuation_prompt(context: dict[str, Any]) -> str:
+    """Build a compact context handoff prompt for a brand-new OpenCode chat."""
+    title = str(context.get("title") or "OpenCode chat").strip() or "OpenCode chat"
+    directory = str(context.get("directory") or "").strip() or "(unknown)"
+    summary = str(context.get("summary") or "").strip()
+    messages = context.get("messages") or []
+    latest_request = str(context.get("latest_request") or "").strip()
+    lines: list[str] = []
+    for msg in messages:
+        role = str(msg.get("role") or "user")
+        label = "User" if role == "user" else "Assistant"
+        text = " ".join(str(msg.get("text") or "").split())
+        if text:
+            lines.append(f"- {label}: {text}")
+    messages_block = "\n".join(lines) if lines else "(none)"
+    prompt = (
+        "You are continuing an earlier OpenCode chat in a brand-new session because the old chat "
+        "is no longer accepted by the free-tier gateway. Use the context below as your working memory. "
+        "Do not claim to have done any new work yet.\n\n"
+        "## Project\n"
+        f"Title: {title}\n"
+        f"Directory: {directory}\n\n"
+        "## Compacted context from the previous chat\n"
+        f"{summary or '(no compaction summary available)'}\n\n"
+        "## Recent messages from the previous chat\n"
+        f"{messages_block}\n\n"
+        "## Latest unanswered user request\n"
+        f"{latest_request or '(none)'}\n\n"
+        "## Your task right now\n"
+        "Reply in at most 6 short lines: (1) confirm the context is received, "
+        "(2) name the project and its directory, (3) restate the latest unanswered user request in one sentence, "
+        "and (4) say you are ready to continue. Do not use tools and do not start the task yet."
+    )
+    if len(prompt) > _CONTINUATION_PROMPT_MAX:
+        # Keep the instructions at the end intact; trim the oldest context in the middle.
+        budget = _CONTINUATION_PROMPT_MAX - 220
+        summary = _trim_block(summary, min(len(summary), max(1200, budget // 2)))
+        messages_block = _trim_block(messages_block, max(400, budget - len(summary) - len(latest_request) - 900))
+        latest_request = _trim_block(latest_request, min(len(latest_request), 1200))
+        prompt = (
+            "You are continuing an earlier OpenCode chat in a brand-new session because the old chat "
+            "is no longer accepted by the free-tier gateway. Use the context below as your working memory. "
+            "Do not claim to have done any new work yet.\n\n"
+            "## Project\n"
+            f"Title: {title}\n"
+            f"Directory: {directory}\n\n"
+            "## Compacted context from the previous chat\n"
+            f"{summary or '(no compaction summary available)'}\n\n"
+            "## Recent messages from the previous chat\n"
+            f"{messages_block or '(none)'}\n\n"
+            "## Latest unanswered user request\n"
+            f"{latest_request or '(none)'}\n\n"
+            "## Your task right now\n"
+            "Reply in at most 6 short lines: (1) confirm the context is received, "
+            "(2) name the project and its directory, (3) restate the latest unanswered user request in one sentence, "
+            "and (4) say you are ready to continue. Do not use tools and do not start the task yet."
+        )
+    return prompt
+
+
+def _public_context(context: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "used_compaction": bool(context.get("used_compaction")),
+        "compaction_seq": int(context.get("compaction_seq") or 0),
+        "summary_chars": int(context.get("summary_chars") or 0),
+        "summary_truncated": bool(context.get("summary_truncated")),
+        "message_count": int(context.get("message_count") or 0),
+        "latest_request_chars": int(context.get("latest_request_chars") or 0),
+        "latest_request_excerpt": str(context.get("latest_request_excerpt") or ""),
+        "recent_excerpt": list(context.get("recent_excerpt") or []),
+        "prompt_chars": int(context.get("prompt_chars") or 0),
+    }
 
 
 def model_to_string(obj: Any) -> str:
@@ -377,6 +519,126 @@ class OpenCodeClient:
         finally:
             con.close()
 
+    def build_continuation_context(self, sid: str) -> dict[str, Any] | None:
+        """Read compact handoff context from OpenCode's database (read-only)."""
+        if not sid:
+            return None
+        info = self.session_info(sid)
+        if not info:
+            return None
+        con = self._connect_db()
+        if con is None:
+            return None
+        try:
+            comp_rows = con.execute(
+                "SELECT seq, data FROM session_message WHERE session_id = ? AND type = 'compaction' "
+                "ORDER BY seq DESC LIMIT 24",
+                (sid,),
+            ).fetchall()
+            comp_seq = 0
+            summary = ""
+            for row in comp_rows:
+                try:
+                    cdata = json.loads(row["data"] or "{}")
+                except Exception:
+                    continue
+                status = str(cdata.get("status") or "").strip().lower()
+                candidate = _clean_chat_text(cdata.get("summary") or "")
+                if candidate and status not in ("failed", "error", "cancelled", "canceled"):
+                    comp_seq = int(row["seq"] or 0)
+                    summary = candidate
+                    break
+            if comp_seq:
+                raw_rows = con.execute(
+                    "SELECT seq, type, data FROM session_message WHERE session_id = ? AND seq > ? "
+                    "AND type IN ('user', 'assistant') ORDER BY seq DESC LIMIT 160",
+                    (sid, comp_seq),
+                ).fetchall()
+            else:
+                raw_rows = con.execute(
+                    "SELECT seq, type, data FROM session_message WHERE session_id = ? "
+                    "AND type IN ('user', 'assistant') ORDER BY seq DESC LIMIT 160",
+                    (sid,),
+                ).fetchall()
+            rows = list(reversed(raw_rows))
+            turns: list[dict[str, str]] = []
+            latest_request = ""
+            for row in rows:
+                try:
+                    data = json.loads(row["data"] or "{}")
+                except Exception:
+                    continue
+                kind = str(row["type"] or "")
+                if kind == "user":
+                    text = _clean_chat_text(data.get("text") or "")
+                    if not text or _is_continue_prompt(text):
+                        continue
+                    turns.append({"role": "user", "text": text})
+                    latest_request = text
+                elif kind == "assistant":
+                    if data.get("error"):
+                        continue
+                    text = _message_text(data)
+                    if text:
+                        turns.append({"role": "assistant", "text": text})
+            if not latest_request:
+                # The latest request may sit just outside the recent-message window.
+                user_rows = con.execute(
+                    "SELECT data FROM session_message WHERE session_id = ? AND type = 'user' "
+                    "ORDER BY seq DESC LIMIT 80",
+                    (sid,),
+                ).fetchall()
+                for row in user_rows:
+                    try:
+                        data = json.loads(row["data"] or "{}")
+                    except Exception:
+                        continue
+                    text = _clean_chat_text(data.get("text") or "")
+                    if text and not _is_continue_prompt(text):
+                        latest_request = text
+                        break
+        except Exception:
+            return None
+        finally:
+            con.close()
+
+        summary_original = summary
+        summary_work = _trim_block(summary, _CONTINUATION_SUMMARY_MAX)
+        selected = turns[-_CONTINUATION_MESSAGES_MAX :]
+        messages: list[dict[str, str]] = []
+        for turn in selected:
+            messages.append(
+                {
+                    "role": turn["role"],
+                    "text": _trim_block(turn["text"], _CONTINUATION_MESSAGE_MAX, "…"),
+                }
+            )
+        latest_original = latest_request
+        latest_work = _trim_block(latest_original, _CONTINUATION_REQUEST_MAX, "…")
+        context: dict[str, Any] = {
+            "session_id": sid,
+            "title": str(info.get("title") or "").strip() or "OpenCode chat",
+            "directory": str(info.get("directory") or "").strip(),
+            "model": str(info.get("model") or "").strip(),
+            "used_compaction": bool(comp_seq),
+            "compaction_seq": comp_seq,
+            "summary": summary_work,
+            "summary_chars": len(summary_original),
+            "summary_truncated": len(summary_original) > len(summary_work),
+            "messages": messages,
+            "message_count": len(messages),
+            "latest_request": latest_work,
+            "latest_request_chars": len(latest_original),
+            "latest_request_excerpt": _one_line_excerpt(latest_original, 220),
+            "recent_excerpt": [
+                {"role": t["role"], "text": _one_line_excerpt(t["text"], 180)}
+                for t in turns[-3:]
+            ],
+        }
+        context["prompt"] = build_continuation_prompt(context)
+        context["prompt_chars"] = len(context["prompt"])
+        return context
+
     def model_for_session(self, sid: str) -> str:
         info = self.session_info(sid)
         if info and info.get("model"):
@@ -543,6 +805,22 @@ class OpenCodeClient:
                 "SELECT id FROM session_v2 WHERE fork_session_id = ? AND time_created >= ? "
                 "ORDER BY time_created DESC LIMIT 1",
                 (old_sid, int(since_ms)),
+            ).fetchone()
+            return str(row["id"]) if row else ""
+        except Exception:
+            return ""
+        finally:
+            con.close()
+
+    def _handoff_session_id(self, title: str, since_ms: int, exclude_sid: str = "") -> str:
+        con = self._connect_db()
+        if con is None:
+            return ""
+        try:
+            row = con.execute(
+                "SELECT id FROM session_v2 WHERE title = ? AND time_created >= ? AND id <> ? "
+                "AND COALESCE(fork_session_id, '') = '' ORDER BY time_created DESC LIMIT 1",
+                (title, int(since_ms), exclude_sid),
             ).fetchone()
             return str(row["id"]) if row else ""
         except Exception:
@@ -810,6 +1088,191 @@ class OpenCodeClient:
                 }
         result["elapsed"] = elapsed
         result["output_tail"] = tail
+        return result
+
+    def handoff_session(
+        self,
+        sid: str,
+        model: str,
+        proxy_port: int,
+        *,
+        timeout: float = 90.0,
+    ) -> dict[str, Any]:
+        """Create a brand-new top-level chat seeded with compact context from sid.
+
+        Never forks. The fresh chat is asked only to confirm the handoff and
+        restate the pending request, so it does not start work or use tools.
+        """
+        base: dict[str, Any] = {
+            "ok": False,
+            "reason": "error",
+            "handoff": True,
+            "session_id": "",
+            "old_session_id": sid,
+            "title": "",
+            "context": {},
+            "note": "",
+        }
+        cli = self.cli_path()
+        if not cli:
+            return {**base, "note": "OpenCode CLI not found"}
+        context = self.build_continuation_context(sid)
+        if not context:
+            return {**base, "note": "Could not read session context from OpenCode's database"}
+        public_context = _public_context(context)
+        public_context["prompt_chars"] = int(context.get("prompt_chars") or 0)
+        title = continuation_title(str(context.get("title") or sid))
+        prompt = str(context.get("prompt") or build_continuation_prompt(context))
+        base["title"] = title
+        base["context"] = public_context
+        info_dir = str(context.get("directory") or "").strip()
+        cwd = Path(info_dir) if info_dir else self.paths.home
+        if not cwd.is_dir():
+            cwd = self.paths.home
+        handoff_dir = self.paths.resume_dir()
+        handoff_dir.mkdir(parents=True, exist_ok=True)
+        out_path = handoff_dir / f"handoff-{sid}-{int(time.time() * 1000)}.log"
+        args = [str(cli), "run", "--format", "json", "--title", title]
+        if model:
+            args += ["--model", model]
+        args.append(prompt)
+        env = self.proxy_env(proxy_port)
+        start_ms = now_ms() - 500
+        started = time.time()
+        try:
+            out_fh = open(out_path, "wb")
+        except OSError:
+            out_fh = None
+        kwargs: dict[str, Any] = {
+            "cwd": str(cwd),
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": out_fh if out_fh is not None else subprocess.DEVNULL,
+            "stderr": subprocess.STDOUT,
+            "close_fds": True,
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        try:
+            proc = subprocess.Popen(args, **kwargs)
+        except Exception as exc:
+            if out_fh:
+                out_fh.close()
+            return {**base, "note": f"could not start OpenCode: {exc}"}
+        finally:
+            if out_fh:
+                out_fh.close()
+
+        target = ""
+        assistant: dict[str, Any] | None = None
+        result: dict[str, Any] | None = None
+
+        def find_target() -> str:
+            try:
+                text = out_path.read_bytes()[-65536:].decode("utf-8", errors="replace")
+            except OSError:
+                text = ""
+            for found in _SESSION_RE.findall(text):
+                if found and found != sid:
+                    return found
+            return self._handoff_session_id(title, start_ms, sid)
+
+        try:
+            deadline = started + max(20.0, float(timeout))
+            while time.time() < deadline:
+                time.sleep(0.5)
+                if not target:
+                    target = find_target()
+                    if target:
+                        self.app.note_transient_session(target)
+                if target:
+                    assistant = self._assistant_result(target, start_ms)
+                    if assistant:
+                        break
+                if proc.poll() is not None:
+                    time.sleep(0.8)
+                    if not target:
+                        target = find_target()
+                        if target:
+                            self.app.note_transient_session(target)
+                    if target:
+                        assistant = self._assistant_result(target, start_ms)
+                    break
+        finally:
+            self._kill_proc(proc)
+
+        elapsed = round(time.time() - started, 2)
+        tail = self._output_tail(out_path)
+        if assistant:
+            verdict = str(assistant.get("verdict") or "")
+            if verdict == "works":
+                result = {
+                    "ok": True,
+                    "reason": "ok",
+                    "note": "fresh chat acknowledged the handoff",
+                    "session_id": target,
+                }
+            elif verdict == "spent":
+                created = int(assistant.get("created_ms") or 0) or now_ms()
+                retry_ms = int(assistant.get("retry_after_ms") or 0)
+                back_at = (created + retry_ms) / 1000.0 if retry_ms > 0 else next_utc_midnight()
+                result = {
+                    "ok": False,
+                    "reason": "free-limit",
+                    "note": "fresh chat hit the free usage limit",
+                    "session_id": target,
+                    "back_at": back_at,
+                    "retry_after_ms": retry_ms,
+                }
+            else:
+                result = {
+                    "ok": False,
+                    "reason": "error",
+                    "note": str(assistant.get("note") or "fresh chat reported a model error")[:200],
+                    "session_id": target,
+                }
+        if result is None:
+            low = tail.lower()
+            if "free usage limit" in low or "free-limit" in low or "freeusagelimit" in low:
+                result = {
+                    "ok": False,
+                    "reason": "free-limit",
+                    "note": "fresh chat hit the free usage limit",
+                    "session_id": target,
+                    "back_at": next_utc_midnight(),
+                    "retry_after_ms": 0,
+                }
+            elif target:
+                result = {
+                    "ok": False,
+                    "reason": "error",
+                    "note": ("fresh chat did not confirm the handoff in time" if not tail else tail[:200]),
+                    "session_id": target,
+                }
+            else:
+                result = {
+                    "ok": False,
+                    "reason": "error",
+                    "note": ("no fresh chat was created in time" if not tail else tail[:200]),
+                    "session_id": "",
+                }
+
+        if result.get("ok"):
+            if target:
+                self.app.forget_transient_session(target)
+        elif target:
+            # Failed handoffs must never become new blocked-session entries.
+            self.cleanup_probe(target)
+        result.update(
+            {
+                "handoff": True,
+                "title": title,
+                "old_session_id": sid,
+                "context": public_context,
+                "elapsed": elapsed,
+                "output_tail": tail,
+            }
+        )
         return result
 
     # ------------------------------------------------------------------ launching

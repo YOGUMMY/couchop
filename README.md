@@ -1,10 +1,10 @@
-# CouchHop v2.1.0
+# CouchHop v2.2.0
 
 ![CouchHop — OpenCode control center for Windows](assets/banner.png)
 
-**CouchHop** is a native Windows desktop app that keeps OpenCode 2.6.x sessions moving when a free-tier usage limit hits. It runs a local proxy, watches OpenCode's database and log for free-limit errors, rotates to a fresh egress IP, checks quota with a fresh archived probe chat, and resumes or forks blocked chats — all from a chamfered amber-and-graphite control center with its own app window and icon.
+**CouchHop** is a native Windows desktop app that keeps OpenCode 2.6.x sessions moving when a free-tier usage limit hits. It runs a local proxy, watches OpenCode's database and log for free-limit errors, rotates to a fresh egress IP, checks quota with a fresh archived probe chat, and recovers blocked chats by continuing them in a brand-new session seeded with compact context — all from a chamfered amber-and-graphite control center with its own app window and icon.
 
-![Version](https://img.shields.io/badge/version-2.1.0-f2b318)
+![Version](https://img.shields.io/badge/version-2.2.0-f2b318)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-151619)
 [![License](https://img.shields.io/badge/license-MIT-151619)](LICENSE)
 
@@ -75,7 +75,20 @@ If the requested UI port is already occupied by another CouchHop instance, the l
 
 ---
 
-## What changed in v2.1.0
+## What changed in v2.2.0
+
+| Area | v2.1.0 | v2.2.0 |
+| --- | --- | --- |
+| Recovery | Resumed the old chat, then handed it off with `--fork` | **Fresh continuation:** resumes the old chat once, then starts a brand-new top-level chat seeded with compact context — because the gateway can keep refusing old/forked sessions even when new chats work |
+| Context handoff | Fork cloned the full ~3,000-message history | Seed prompt built from the latest completed compaction summary, post-compaction user/assistant messages, and the latest unanswered user request (so updates like "now add LEAGUES" are not lost) |
+| Stale chats & forks | Forked children could still hit the limit | Old chats are marked **stale**; legacy v2.1.0 fork children are **superseded** instead of duplicated; failed continuation chats are deleted and ignored for 1 hour |
+| Guard | Two resumed attempts → fork | Resume old chat once → on free-limit immediately continue fresh; if the fresh chat is also refused, burn the IP and hop/cooldown as before |
+| Session actions | Resume now / Fork & resume | **Continue fresh** (new chat with compact context) and **Retry old chat**; each session shows the continuation target, context chips, latest unanswered request excerpt, and expandable recent-message seed |
+| Stats | Handed off counted forks | **Continued fresh** counts real continuation chats; old chats retired/closed shown separately |
+| Visuals | Flat graphite panels | Richer layered backdrop, floating glass topbar, chamfered gradient buttons/inputs, tone-coded stat cards with icons, status-tinted session cards, dedicated handoff details panel, upgraded diagnostics/footer/modal and responsive layout |
+| Tests | 109 | 132 (fresh-continuation, stale/supersede, transient ignore, API and UI regressions) |
+
+### What changed in v2.1.0
 
 | Area | v2.0.0 | v2.1.0 |
 | --- | --- | --- |
@@ -96,11 +109,11 @@ If the requested UI port is already occupied by another CouchHop instance, the l
 | Egress choices | WARP proxy + Tor bundled | WARP, Tor SOCKS5 + NEWNYM, Custom HTTP/SOCKS5, Direct (diagnostics) |
 | Detection | Log tail | OpenCode SQLite (read-only) + log tail; uses `retryAfterMs` for accurate reset times |
 | Probe | Shared test chat | Brand-new archived `CouchHop probe` chat per egress, cleaned up afterwards |
-| Stale blocked chat | Retry / wait | Resume, then one-generation `--fork` handoff after repeated stale limits |
+| Stale blocked chat | Retry / wait | Resume once, then continue in a fresh session with compact context |
 | Config safety | Rewrites OpenCode wiring directly | Explicit confirmation, timestamped backups, redacted status, restore action |
 | API security | Local process | Token-authenticated, same-origin POST checks, strict CSP, no external assets or telemetry |
 
-Git history and tags `v1.1`–`v1.5` are preserved. The old v1.5 `cpp/`, `python/`, and `assets/` trees were removed from `main` in v2.0.0; v2.1.0 adds fresh brand assets under `assets/` (logo, icons, README banner, and screenshot).
+Git history and tags `v1.1`–`v1.5` are preserved. The old v1.5 `cpp/`, `python/`, and `assets/` trees were removed from `main` in v2.0.0; v2.1.0 added fresh brand assets under `assets/` (logo, icons, README banner, and screenshot), and v2.2.0 adds the fresh-continuation recovery flow and polished UI.
 
 ---
 
@@ -108,7 +121,7 @@ Git history and tags `v1.1`–`v1.5` are preserved. The old v1.5 `cpp/`, `python
 
 - **Windows 10/11** (primary target; filesystem discovery has POSIX fallbacks, but Windows is what is tested and supported).
 - **`CouchHop.exe`** needs nothing else. Running from source needs **Python 3.11 or newer** on `PATH` (developed and tested on **Python 3.14.6**). The backend uses the standard library; the native window uses **`pywebview>=6.2,<7`** with the **Microsoft Edge WebView2 Runtime** (included with Windows 11 and current Windows 10; without `pywebview`, CouchHop falls back to a chromeless Edge/Chrome `--app` window).
-- **OpenCode Desktop / CLI 2.6.x** for detection, probe, resume, fork, and launch features. CouchHop reads `opencode.db` and `opencode.log`, and runs `opencode-cli` for recovery actions.
+- **OpenCode Desktop / CLI 2.6.x** for detection, probe, resume, continuation, and launch features. CouchHop reads `opencode.db` and `opencode.log`, and runs `opencode-cli` for recovery actions.
 - **Cloudflare WARP** (`warp-cli.exe`) with a registered client for the **WARP** lane. CouchHop can switch WARP into proxy mode on `127.0.0.1:40000` when needed.
 - Optional **Tor** with SOCKS5 on `127.0.0.1:9050` and control port on `127.0.0.1:9051` (control port must accept empty/null `AUTHENTICATE`).
 - Optional **HTTP/HTTPS/SOCKS5 custom proxy** with optional username/password.
@@ -158,7 +171,7 @@ Egress IP checks go through the local proxy to `https://www.cloudflare.com/cdn-c
 - On startup, scans the last two hours of assistant messages for recovery context using `session_v2` and `session_message`, then tracks new rows by `seq`. History-scan findings are surfaced as blocked history but never treated as a live limit and never burn the current IP.
 - Polls new messages every ~2 seconds and detects `provider.free-limit` / free-limit errors, reading `retryAfterMs` (or `retry_after_ms`) to compute the accurate reset time. If no retry value exists, the fallback is the next **00:05 UTC** (conservative daily reset margin).
 - Tails `opencode.log` from its current end for free-limit lines with a session ID, supplementing the database.
-- Ignores archived sessions, CouchHop's own probe chats, old openhop probe chats (`IP test`, `openhop` IP-test folders), stale errors for already-resolved sessions, and errors from chats already handed off via fork.
+- Ignores archived sessions, CouchHop's own probe chats, old openhop probe chats (`IP test`, `openhop` IP-test folders), stale errors for already-resolved sessions, chats already superseded by a continuation, and transient continuation sessions that failed and were deleted.
 
 ### Guard loop
 
@@ -172,11 +185,12 @@ The guard wakes when the watcher sees a live free-limit error, on a 2-second tic
    - **Spent:** burns the current IP until its reset time, then auto-hops or cools down.
    - **Inconclusive:** logs a warning and tries the real session directly.
    - Probe chats are excluded from recovery and deleted after the test by default (`probe_cleanup`). Probe output is kept in `probe/last_probe.log`.
-5. **Resume or fork:** runs `opencode-cli run --format json --session <sid> [--fork] --model <model> continue` with proxy environment variables injected, and verifies delivery by looking for the new user message in SQLite. Output is kept in `resume/`.
-   - If the egress probe worked, the IP is not burned when an old chat still reports a free limit. After two unsuccessful direct resume attempts, CouchHop automatically hands the chat off to a forked chat (`--fork`).
-   - **Fork handoff is one generation only.** A forked chat is tagged with `is_fork` / `fork_of` when it is created (and legacy queue records are backfilled from `session_v2.fork_session_id`). A forked chat that still reports the limit is never forked again: it is retried at most twice, then paused for ~15 minutes with a note so other blocked chats can recover.
-   - An original chat that is still blocked after two fork attempts is also paused for ~15 minutes, and the guard enters a 60-second cooldown instead of hammering the same chat.
-   - If no working probe exists and resume reports a free limit, the current IP is burned until that session's reset time (or next 00:05 UTC) and the guard hops.
+5. **Resume, then continue fresh:** runs `opencode-cli run --format json --session <sid> --model <model> continue` with proxy environment variables injected, and verifies delivery by looking for the new user message in SQLite. Output is kept in `resume/`.
+   - **Why not fork:** `--fork` clones the entire old history, but the free-tier gateway can keep refusing old/imported/forked sessions even while a brand-new session on the same IP works. So CouchHop does not fork as its recovery path.
+   - **One resume try:** if the egress probe worked, the IP is not burned when the old chat still reports a free limit; the old chat is marked **stale** and CouchHop immediately creates a **fresh continuation chat**.
+   - **Compact context seed:** the new top-level session is created with `opencode-cli run --format json --title "<title> · continued" --model <model> <seed prompt>` in the original directory. The seed combines the latest completed `compaction.summary`, the post-compaction user/assistant messages, and the latest non-`continue` unanswered user request. The fresh chat is asked to acknowledge the context and restate the pending request without using tools or starting work yet.
+   - **Legacy forks:** fork children created by v2.1.0 are superseded (never duplicated): they are hidden from the active queue, marked with the continuation target, and ignored by the guard.
+   - **Failed continuations:** if the fresh chat also hits the free limit, that temporary session is deleted and remembered as transient for 1 hour so it never re-enters the queue; the IP is burned until the session's reset time (or next 00:05 UTC) and the guard hops or cools down. The stale old chat is reset if neither a working probe nor a prior stale state proved the old chat itself is refused.
 6. **Other errors:** schedules a retry and keeps watching.
 
 Manual controls in the app:
@@ -184,7 +198,7 @@ Manual controls in the app:
 - **Hop now:** WARP/Tor only; a manual hop tries up to two rotations and rejects an unchanged or already-burned IP.
 - **Test quota:** runs a fresh probe chat on demand and updates the probe/burn state.
 - **Check IP:** forces an immediate egress check.
-- **Resume now / Fork & resume / Dismiss:** per-session actions. Manual resume/fork still records results, stats, and handoffs.
+- **Continue fresh / Retry old chat / Dismiss:** per-session actions. **Continue fresh** builds compact context and starts a new continuation chat immediately; **Retry old chat** tries resuming the original chat once more. Manual actions still record results, stats, and handoffs.
 
 ---
 
@@ -192,10 +206,12 @@ Manual controls in the app:
 
 Warm dark amber (`#f2b318`), graphite (`#151619` / `#1d1f23`), cream (`#ecebe4`), Inter + Bahnschrift, chamfered panels, and status pills — all served locally with no CDN or external fonts, inside a **1320×900** native app window (minimum 1020×680, dark `#151619` background, resizable, no browser chrome). The header and window/taskbar icon use the chamfered couch-and-arrow badge; the footer reads **Local only · Desktop app**.
 
+The v2.2.0 visual pass keeps the same brand but adds depth and clearer hierarchy: a layered radial/dot/grid backdrop, a floating glass topbar with amber accent lines, chamfered gradient buttons and inputs, tone-coded stat cards with icons and top accent strips, status-tinted session cards with a dedicated stale state, a structured handoff details box (continuation target, context chips, unanswered request excerpt, expandable message seed), and upgraded diagnostics, modal, toast, footer, route map, and responsive layouts. The topbar un-sticks below 980px.
+
 - **Protection** — master switch, lane selector, current egress IP with WARP metadata, Hop now / Test quota / Check IP.
 - **Guard** — blocked count, quick toggles (Auto-resume, Probe first, Auto-hop), current state, next action, last tick, spent-IP streak, last probe, Nudge guard / Settings.
-- **Stat cards** — blocked sessions, resolved, handed off, egress hops, free probes.
-- **Sessions** — recovery queue with status, model, attempt/fork counts, reset/next-try times, per-session actions, and Clear finished.
+- **Stat cards** — blocked sessions, resolved, **Continued fresh** (actual continuations with old chats retired/closed), egress hops, free probes.
+- **Sessions** — recovery queue with status badges (`Blocked`, `Stale chat`, `Resumed`, `Continued`), model, attempt/continuation counts, reset/next-try times, per-session **Continue fresh** and **Retry old chat** actions, and handoff details. Stale chats show the continuation target and the compact context that was carried over; superseded legacy forks are shown in a muted info state.
 - **Activity** — live event feed, newest first, mirrored to `couchhop.log`.
 - **Egress route** — visual path from OpenCode → local proxy → selected lane → Internet, plus lane readiness and Configure/Repair actions.
 - **Diagnostics** — WARP, Tor, OpenCode CLI/service/Desktop, wiring status, backups, local proxy stats, database/log discovery, and folder shortcuts.
@@ -212,11 +228,11 @@ Default folder: **`%LOCALAPPDATA%\CouchHop`** (override `COUCHHOP_HOME`).
 | Path | Contents |
 | --- | --- |
 | `settings.json` | Validated settings (including custom proxy URL; may contain credentials) |
-| `state.json` | Protection state, current IP cache, burn list, blocked sessions, handoffs, guard state, stats |
+| `state.json` | Protection state, current IP cache, burn list, blocked/stale sessions, continuation handoffs, transient failed sessions (ignored for 1h), guard state, stats |
 | `couchhop.log` | Redacted event log; rotates at 2 MB to `couchhop.log.1` |
 | `backups/` | `service-<timestamp>-<ms>.json` copies of OpenCode `service.json` (12 newest; sensitive) |
 | `probe/` | `last_probe.log` from the newest fresh quota probe |
-| `resume/` | Per-attempt `opencode-cli run` output logs for resumes/forks |
+| `resume/` | Per-attempt `opencode-cli run` output logs for resumes and fresh continuations |
 | `window-profile/` | Isolated profile used only by the chromeless Edge/Chrome fallback window |
 
 Settings keys and defaults:
@@ -233,14 +249,14 @@ Settings keys and defaults:
 | `auto_hop_idle` | `true` | Rotate WARP/Tor when the current IP is spent |
 | `probe_model` | `""` | Optional model override for probes; blank auto-detects |
 | `probe_timeout` | `45` | Seconds for a probe run (10–180) |
-| `resume_timeout` | `60` | Seconds for a resume/fork run (15–240) |
+| `resume_timeout` | `60` | Seconds for a resume/continuation run (15–240) |
 | `max_hops_without_success` | `3` | Spent IPs in a row before a 60s cooldown (1–10) |
 | `restore_direct_on_exit` | `true` | Remove CouchHop proxy wiring and restart OpenCode when CouchHop quits while wired |
 | `ip_refresh_seconds` | `90` | Egress IP cache lifetime (15–3600) |
 | `probe_cleanup` | `true` | Delete the temporary probe chat after each test |
 | `ui_port`, `proxy_port` | `42817`, `42828` | Default listener ports; override per launch |
 
-State housekeeping: expired burn entries are pruned, finished sessions older than 24 hours are removed on startup, and hop/handoff history is capped at 50 entries each.
+State housekeeping: expired burn entries are pruned, finished sessions older than 24 hours are removed on startup, transient failed continuation sessions are forgotten after 1 hour, and hop/handoff history is capped at 50 entries each.
 
 ---
 
@@ -259,13 +275,13 @@ State housekeeping: expired burn entries are pruned, finished sessions older tha
 
 ## Tests
 
-The suite covers URL parsing/redaction, settings persistence/validation, proxy tunneling and upstream SOCKS5/HTTP authentication, WARP/Tor/custom/direct lane logic, SQLite/log watchers, full guard state transitions (including fork-lineage and cooldown regressions), probe/resume/fork handoff, `service.json` wiring/backups/restoration, server auth/CSP/endpoints, and the desktop host/icon/CLI defaults — using temporary environments and local fake servers; no real WARP, Tor, or OpenCode needed.
+The suite covers URL parsing/redaction, settings persistence/validation, proxy tunneling and upstream SOCKS5/HTTP authentication, WARP/Tor/custom/direct lane logic, SQLite/log watchers, full guard state transitions (including fresh-continuation, stale/supersede, transient-ignore, and cooldown regressions), compact-context seed building, probe/resume/continuation handoff, `service.json` wiring/backups/restoration, server auth/CSP/endpoints, and the desktop host/icon/CLI defaults — using temporary environments and local fake servers; no real WARP, Tor, or OpenCode needed.
 
 ```bat
 py -3 -m unittest discover -s tests -t .
 ```
 
-Expected: **109 tests pass** (about 40 seconds on Windows).
+Expected: **132 tests pass** (about 50 seconds on Windows).
 
 ---
 
@@ -290,10 +306,10 @@ CouchHop/
   src/couchhop/
     __main__.py           Entry point: desktop window by default, attach-to-existing, headless mode
     desktop.py            Native pywebview / Edge WebView2 window host + app-window fallback, icon lookup
-    app.py                Orchestration, burn list, probe/resume, fork lineage, snapshot
-    guard.py              Auto recovery state machine, fork-lineage backfill, cooldown scheduling
+    app.py                Orchestration, burn list, probe/resume, fresh continuation, legacy-fork supersede, snapshot
+    guard.py              Auto recovery state machine, resume-once-then-continue, cooldown scheduling
     watcher.py            Read-only SQLite + log watcher
-    opencode.py           Discovery, service.json wiring/backups, probe/resume/fork/launch
+    opencode.py           Discovery, service.json wiring/backups, probe/resume, compact-context continuation seed, launch
     egress.py             WARP, Tor NEWNYM, custom proxy, direct, IP checks
     proxy.py              Local HTTP/CONNECT proxy with HTTP/SOCKS5 upstreams
     server.py             Token-auth local JSON API + static UI server
@@ -354,16 +370,16 @@ The result is a windowed, single-file `CouchHop.exe` with the chamfer icon embed
 - **No model for a quota probe:** set **Probe model** in Settings (for example `opencode/deepseek-v4.1-flash-free#max`) or make sure OpenCode has recently run with `--model` so the CLI log contains one, or have a blocked session with a known model.
 - **Service restart failed after wiring:** the save and backup still succeeded. Restart OpenCode Desktop or its service manually; the app reports this as a warning.
 - **OpenCode not detected:** use **Launch OpenCode** or verify the CLI/Desktop/DB/log paths in Diagnostics. Paths can be overridden with the environment variables listed above.
-- **A chat keeps hitting the free limit:** that usually means the current egress is spent. Check **Test quota** / **Hop now**, and watch the guard — forked chats are deliberately capped at one generation and paused ~15 minutes instead of spawning endless duplicates.
+- **A chat keeps hitting the free limit:** that usually means the current egress is spent, or the old chat itself is being refused while fresh sessions work. Check **Test quota** / **Hop now**; if a probe succeeds but the old chat still reports a limit, press **Continue fresh** (the guard does this automatically after one failed resume) to start a new chat with compact context. Legacy fork children are superseded rather than duplicated.
 - **A stale window says "Session token expired":** reload/close and reopen the window (or launch `CouchHop.exe` again); each CouchHop start uses a new local token.
 
 ---
 
 ## Versioning and publishing
 
-- Version: **2.1.0** in `src/couchhop/__init__.py` and `pyproject.toml`.
-- Git tag: **`v2.1.0`**.
-- The desktop app, branding, and fork-lineage fix were published over the v2.0.0 tree on `main` while preserving the repository's earlier commits and tags (`v1.1`–`v1.5`, `v2.0.0`).
+- Version: **2.2.0** in `src/couchhop/__init__.py` and `pyproject.toml`.
+- Git tag: **`v2.2.0`**.
+- The desktop app, branding, and v2.1.0 fork-lineage fix were published over the v2.0.0 tree on `main`; v2.2.0 adds fresh-continuation recovery and the polished UI while preserving all earlier commits and tags (`v1.1`–`v1.5`, `v2.0.0`, `v2.1.0`).
 - Never commit `%LOCALAPPDATA%\CouchHop`, `service.json`, backups, probe/resume logs, proxy credentials, or local build outputs (`CouchHop.exe`, `dist/`, `build/`, `*.spec`).
 
 ## License

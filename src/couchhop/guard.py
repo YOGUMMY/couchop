@@ -1,6 +1,7 @@
-"""Automatic recovery loop: hop spent egress, probe fresh quota, resume or fork sessions."""
+"""Automatic recovery loop: hop spent egress, probe fresh quota, resume or continue fresh."""
 from __future__ import annotations
 
+import copy
 import threading
 import time
 from typing import Any
@@ -130,7 +131,10 @@ class Guard:
                 self._handle_burned_ip(lane, settings, current_ip, until, now, reason="current egress is rate-limited")
                 return
 
-        # 2. Find a blocked session that is due.
+        # 2. Find a blocked session that is due. Legacy fork children of a chat
+        # that already continues in a fresh top-level chat are superseded first,
+        # and original chats are always handled before their fork children.
+        app.supersede_legacy_forks()
         blocked = app.get_blocked_sessions(due_only=True)
         if not blocked:
             self._set_state("watching", "No blocked sessions", 0.0)
@@ -139,8 +143,11 @@ class Guard:
             self._set_state("watching", "Auto-resume is off", 0.0)
             return
 
-        session = blocked[0]
-        sid = session["id"]
+        session = self._pick_session(blocked)
+        if session is None:
+            self._set_state("watching", "No blocked sessions", 0.0)
+            return
+        sid = str(session["id"])
         model = (
             session.get("model")
             or settings.get("probe_model")
@@ -186,99 +193,128 @@ class Guard:
             else:
                 self._emit_throttled("info", "guard", "No model detected for a quota probe; trying the session directly.")
 
-        # 4. Resume, or fork when the old session stays blocked on a working IP.
-        attempts = int(session.get("attempts") or 0)
-        fork_attempts = int(session.get("fork_attempts") or 0)
-        is_fork = bool(session.get("is_fork") or session.get("fork_of"))
+        # 4. Recover: try the old chat once on a working egress. If it still
+        # reports a free limit, immediately hand off to a brand-new chat seeded
+        # with compact context instead of forking or retrying the old chat.
         if "is_fork" not in session and sid:
             # Backfill lineage once for records created before fork tracking.
             info = app.opencode.session_info(sid)
             fork_parent = str((info or {}).get("fork_session_id") or "").strip()
-            is_fork = bool(fork_parent)
-            with app.state_lock:
-                rec = app.state.data.get("sessions", {}).get(sid, {})
-                rec["is_fork"] = is_fork
-                if is_fork:
-                    rec["fork_of"] = fork_parent
-                    rec["fork_attempts"] = max(int(rec.get("fork_attempts") or 0), 2)
-                app.state.save()
-            if is_fork:
-                fork_attempts = max(fork_attempts, 2)
+            if fork_parent:
+                with app.state_lock:
+                    rec = app.state.data.get("sessions", {}).get(sid)
+                    if isinstance(rec, dict):
+                        rec["is_fork"] = True
+                        rec["fork_of"] = fork_parent
+                        rec["fork_attempts"] = max(int(rec.get("fork_attempts") or 0), 2)
+                        app.state.save()
+                session["is_fork"] = True
+                session["fork_of"] = fork_parent
         working_probe = bool(
             settings.get("probe_before_resume", True)
             and probe_verdict == "works"
             and probe_ip == current_ip
         )
-        if working_probe and attempts >= 2 and fork_attempts >= 2:
-            # Two fresh forks were made on a working egress and still reported
-            # a limit, or this chat is itself a fork. Stop hammering it and move
-            # its next attempt out so other blocked chats can still recover.
-            with app.state_lock:
-                rec = app.state.data.get("sessions", {}).get(sid, {})
-                rec["next_attempt_at"] = now + 900.0
-                if is_fork:
-                    rec["note"] = "Forked chat still hits the free limit; paused"
-                app.state.save()
-            note = (
-                "Forked chat is still blocked; cooling down and trying other chats"
-                if is_fork
-                else "Session still blocked after two fork attempts; cooling down"
-            )
-            self._set_state("backoff", note, now + 60.0)
-            self._emit_throttled(
-                "warn",
-                "guard",
-                f"“{session.get('title') or sid}” is still blocked; pausing it so other chats can recover.",
-                60.0,
-            )
-            return
-        use_fork = bool(
-            not is_fork
-            and attempts >= 2
-            and session.get("last_failure") == "free-limit"
-            and working_probe
-            and fork_attempts < 2
-        )
-        self._set_state("resuming", f"Handing off {session.get('title') or sid} to a forked chat" if use_fork else f"Resuming {session.get('title') or sid}")
-        result = app.resume_session(sid, fork=use_fork, manual=False)
-        if result.get("ok"):
-            with app.state_lock:
-                app.state.data.setdefault("guard", {})["consecutive_burned"] = 0
-                app.state.save()
-            self._set_state("watching", "Session resumed", 0.0)
-            self.wake()
-            return
+        stale_before = bool(session.get("stale"))
+        stale = stale_before
+        title = str(session.get("title") or sid)
 
-        if result.get("reason") == "free-limit":
-            if working_probe:
-                # The egress works (fresh probe answered), so the old chat is stale.
-                self._emit_throttled(
-                    "warn",
-                    "guard",
-                    "Session still reports a free limit on a working egress; it will be handed off to a forked chat.",
-                    10.0,
-                )
+        if not stale:
+            self._set_state("resuming", f"Trying old chat “{title}”")
+            result = app.resume_session(sid, fork=False, manual=False)
+            if result.get("ok"):
+                with app.state_lock:
+                    app.state.data.setdefault("guard", {})["consecutive_burned"] = 0
+                    app.state.save()
+                self._set_state("watching", "Session resumed", 0.0)
+                self.wake()
+                return
+            if result.get("reason") == "free-limit":
+                if working_probe:
+                    app.mark_session_stale(
+                        sid,
+                        "Old chat refused on a working egress; continuing in a fresh chat",
+                    )
+                    self._emit_throttled(
+                        "warn",
+                        "guard",
+                        f"Old chat “{title}” still reports a free limit on a working egress; creating a fresh continuation chat.",
+                        10.0,
+                    )
+                else:
+                    app.mark_session_stale(
+                        sid,
+                        "Old chat hit the free limit; trying a fresh continuation chat",
+                    )
+                stale = True
+            else:
+                # Other errors: app.resume_session already scheduled a retry.
                 with app.state_lock:
                     rec = app.state.data.get("sessions", {}).get(sid, {})
-                    next_at = float(rec.get("next_attempt_at") or 0.0) or (time.time() + 5.0)
-                self._set_state("watching", "Waiting to retry or fork the stale session", next_at)
+                    next_at = float(rec.get("next_attempt_at") or 0.0)
+                self._set_state("watching", "Resume failed; will retry", next_at)
                 return
-            # No working probe: treat the egress as spent.
-            until = float(session.get("back_at") or 0.0) or next_utc_midnight()
-            app.burn_ip(current_ip, until, "resume hit the free limit", sid)
-            with app.state_lock:
-                guard = app.state.data.setdefault("guard", {})
-                guard["consecutive_burned"] = int(guard.get("consecutive_burned") or 0) + 1
-                consecutive = int(guard["consecutive_burned"])
-                app.state.save()
-            self._handle_burned_ip(lane, settings, current_ip, until, time.time(), reason="resume hit the free limit", already_counted=True, consecutive=consecutive)
-            return
 
-        # Other errors: app.resume_session already scheduled a retry.
-        with app.state_lock:
-            rec = app.state.data.get("sessions", {}).get(sid, {})
-            next_at = float(rec.get("next_attempt_at") or 0.0)
-        self._set_state("watching", "Resume failed; will retry", next_at)
+        if stale:
+            self._set_state("resuming", f"Continuing “{title}” in a fresh chat")
+            result = app.continue_session(sid, manual=False)
+            if result.get("ok"):
+                with app.state_lock:
+                    app.state.data.setdefault("guard", {})["consecutive_burned"] = 0
+                    app.state.save()
+                self._set_state("watching", "Session continued in a fresh chat", 0.0)
+                self.wake()
+                return
+            if result.get("reason") == "free-limit":
+                if not stale_before and not working_probe:
+                    # The old chat was never proven stale on a working egress;
+                    # keep it eligible so a fresh IP can resume it normally.
+                    with app.state_lock:
+                        rec = app.state.data.get("sessions", {}).get(sid)
+                        if isinstance(rec, dict):
+                            rec["stale"] = False
+                            rec["stale_at"] = 0.0
+                            app.state.save()
+                # app.continue_session already burned the IP and counted it.
+                with app.state_lock:
+                    guard = app.state.data.setdefault("guard", {})
+                    consecutive = int(guard.get("consecutive_burned") or 0)
+                    current_ip = str(app.state.data.get("current_ip") or current_ip)
+                burned = app.burned_entry(current_ip)
+                until = float((burned or {}).get("until") or 0.0) or next_utc_midnight()
+                self._handle_burned_ip(
+                    lane,
+                    settings,
+                    current_ip,
+                    until,
+                    time.time(),
+                    reason="fresh continuation hit the free limit",
+                    already_counted=True,
+                    consecutive=consecutive,
+                )
+                return
+            with app.state_lock:
+                rec = app.state.data.get("sessions", {}).get(sid, {})
+                next_at = float(rec.get("next_attempt_at") or 0.0)
+            self._set_state("watching", "Fresh continuation failed; will retry", next_at)
+
+    def _pick_session(self, blocked: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Pick the next due chat, promoting an original chat over its legacy forks."""
+        if not blocked:
+            return None
+        app = self.app
+        now = time.time()
+        first = blocked[0]
+        if first.get("is_fork") or first.get("fork_of"):
+            root_id = str(first.get("fork_of") or "")
+            with app.state_lock:
+                root = (app.state.data.get("sessions") or {}).get(root_id)
+                if isinstance(root, dict) and root.get("status") in ("blocked", "resuming"):
+                    if float(root.get("next_attempt_at") or 0.0) > now:
+                        root["next_attempt_at"] = now
+                        app.state.save()
+                    return copy.deepcopy(root)
+        return first
 
     def _handle_burned_ip(
         self,

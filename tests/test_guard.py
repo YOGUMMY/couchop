@@ -25,6 +25,7 @@ class GuardTests(TempEnvTestCase):
         self.probes: list[str] = []
         self.hops: list[str] = []
         self.resumes: list[tuple[str, bool]] = []
+        self.continuations: list[str] = []
         self.egress_lane_available = True
 
         self.app.egress.lane_status = lambda lane: {  # type: ignore[method-assign]
@@ -121,6 +122,52 @@ class GuardTests(TempEnvTestCase):
 
         self.app.resume_session = resume_session  # type: ignore[method-assign]
 
+    def _continue_stub(self, outcomes: list[dict]):
+        calls = iter(outcomes)
+
+        def continue_session(sid: str, manual: bool = False):
+            self.continuations.append(sid)
+            try:
+                result = next(calls)
+            except StopIteration:
+                result = {"ok": False, "reason": "error", "note": "no more stub outcomes"}
+            out = {
+                "handoff": True,
+                "forked": False,
+                "title": "Blocked chat · continued",
+                "old_title": "Blocked chat",
+                "old_session_id": sid,
+                "session_id": sid,
+                "context": {},
+                "elapsed": 1.0,
+            }
+            out.update(result)
+            return out
+
+        self.app.continue_session = continue_session  # type: ignore[method-assign]
+
+    def _handoff_stub(self, outcomes: list[dict]):
+        """Stub at the OpenCode layer so app.continue_session logic runs for real."""
+        calls = iter(outcomes)
+
+        def handoff_session(sid: str, model: str, port: int, timeout: float = 60):
+            self.continuations.append(sid)
+            try:
+                result = next(calls)
+            except StopIteration:
+                result = {"ok": False, "reason": "error", "note": "no more stub outcomes"}
+            out = {
+                "handoff": True,
+                "title": "Blocked chat · continued",
+                "old_session_id": sid,
+                "context": {},
+                "elapsed": 1.0,
+            }
+            out.update(result)
+            return out
+
+        self.app.opencode.handoff_session = handoff_session  # type: ignore[method-assign]
+
     # ------------------------------------------------------------------ tests
     def test_paused_and_auto_resume_off_states(self) -> None:
         self._session()
@@ -190,44 +237,46 @@ class GuardTests(TempEnvTestCase):
         self.assertEqual(self.app.state.data["guard"]["state"], "watching")
         self.assertEqual(self.app.state.data["guard"]["last_note"], "Session resumed")
 
-    def test_working_probe_forks_stale_session_after_two_attempts(self) -> None:
-        self._session(attempts=2, last_failure="free-limit", fork_attempts=0)
+    def test_working_probe_then_free_limit_continues_in_fresh_chat(self) -> None:
+        self._session()
         self._write_state()
         self.app.state.data["last_probe"] = {"ip": self.ip["value"], "verdict": "works", "at": time.time()}
-        self._resume_stub([{"ok": True, "reason": "ok", "session_id": "ses_forknew", "forked": True, "note": "continue delivered"}])
+        self._resume_stub([{"ok": False, "reason": "free-limit", "session_id": "ses_blocked01", "forked": False, "note": "limit"}])
+        self._continue_stub([{"ok": True, "session_id": "ses_fresh00001", "title": "Blocked chat · continued"}])
 
         self.guard._tick_locked()
         self.assertEqual(self.probes, [], "fresh working probe for this IP is reused")
-        self.assertEqual(self.resumes, [("ses_blocked01", True)])
-        self.assertEqual(self.app.state.data["guard"]["state"], "watching")
-
-    def test_fork_free_limit_on_working_egress_does_not_burn_ip(self) -> None:
-        self._session(attempts=2, last_failure="free-limit", fork_attempts=0)
-        self._write_state()
-        self.app.state.data["last_probe"] = {"ip": self.ip["value"], "verdict": "works", "at": time.time()}
-        self._resume_stub([{"ok": False, "reason": "free-limit", "session_id": "ses_blocked01", "forked": True, "note": "limit"}])
-        self._hop_stub(True)
-
-        self.guard._tick_locked()
-        self.assertEqual(self.resumes, [("ses_blocked01", True)])
+        self.assertEqual(self.resumes, [("ses_blocked01", False)], "old chat is retried once before handing off")
+        self.assertEqual(self.continuations, ["ses_blocked01"])
         self.assertEqual(self.app.state.data["burned"], {})
         self.assertEqual(self.hops, [])
         self.assertEqual(self.app.state.data["guard"]["state"], "watching")
-        self.assertIn("waiting to retry", self.app.state.data["guard"]["last_note"].lower())
+        self.assertEqual(self.app.state.data["guard"]["last_note"], "Session continued in a fresh chat")
+        self.assertTrue(self.app.state.data["sessions"]["ses_blocked01"]["stale"])
 
-    def test_two_failed_forks_triggers_cooldown_not_constant_retry(self) -> None:
-        self._session(attempts=4, last_failure="free-limit", fork_attempts=2)
+    def test_stale_session_skips_resume_and_continues_directly(self) -> None:
+        self._session(stale=True, stale_at=time.time() - 60, attempts=2)
         self._write_state()
         self.app.state.data["last_probe"] = {"ip": self.ip["value"], "verdict": "works", "at": time.time()}
+        self._continue_stub([{"ok": True, "session_id": "ses_fresh00002", "title": "Blocked chat · continued"}])
 
         self.guard._tick_locked()
-        guard = self.app.state.data["guard"]
-        self.assertEqual(self.resumes, [])
-        self.assertEqual(guard["state"], "backoff")
-        self.assertGreater(guard["backoff_until"], time.time() + 50)
-        self.assertIn("two fork attempts", guard["last_note"].lower())
+        self.assertEqual(self.resumes, [], "a session already proven stale must not retry the old chat")
+        self.assertEqual(self.continuations, ["ses_blocked01"])
+        self.assertEqual(self.app.state.data["guard"]["state"], "watching")
+        self.assertEqual(self.app.state.data["guard"]["last_note"], "Session continued in a fresh chat")
 
-    def test_forked_chat_is_paused_without_forking_again(self) -> None:
+    def test_legacy_fork_child_is_superseded_when_root_handed_off(self) -> None:
+        now = time.time()
+        self._session(
+            sid="ses_root00001",
+            status="handed_off",
+            handoff_to="ses_new000001",
+            handoff_title="Original · continued",
+            resolved_at=now,
+            next_attempt_at=0.0,
+            last_seen=now - 60,
+        )
         self._session(
             sid="ses_forkchild1",
             is_fork=True,
@@ -237,54 +286,100 @@ class GuardTests(TempEnvTestCase):
             fork_attempts=2,
         )
         self._write_state()
-        self.app.state.data["last_probe"] = {"ip": self.ip["value"], "verdict": "works", "at": time.time()}
 
         self.guard._tick_locked()
-        guard = self.app.state.data["guard"]
-        self.assertEqual(self.resumes, [], "a forked chat must never be forked again")
-        self.assertEqual(guard["state"], "backoff")
-        self.assertGreater(guard["backoff_until"], time.time() + 50)
-        rec = self.app.state.data["sessions"]["ses_forkchild1"]
-        self.assertGreater(rec["next_attempt_at"], time.time() + 800)
-        self.assertIn("other chats", guard["last_note"].lower())
+        child = self.app.state.data["sessions"]["ses_forkchild1"]
+        self.assertEqual(child["status"], "handed_off")
+        self.assertEqual(child["handoff_to"], "ses_new000001")
+        self.assertEqual(child["handoff_title"], "Original · continued")
+        self.assertIn("superseded", child["note"].lower())
+        self.assertEqual(child["next_attempt_at"], 0.0)
+        self.assertEqual(self.resumes, [])
+        self.assertEqual(self.continuations, [])
+        self.assertEqual(self.app.state.data["guard"]["state"], "watching")
+        self.assertIn("No blocked sessions", self.app.state.data["guard"]["last_note"])
 
-    def test_forked_chat_without_tracked_fork_attempts_still_never_forks(self) -> None:
+    def test_original_chat_is_picked_before_legacy_fork_children(self) -> None:
+        now = time.time()
+        self._session(sid="ses_root00001", last_seen=now - 20, next_attempt_at=now - 1)
         self._session(
-            sid="ses_forkchild2",
+            sid="ses_forkchild1",
             is_fork=True,
             fork_of="ses_root00001",
-            attempts=2,
-            last_failure="free-limit",
-            fork_attempts=0,
+            attempts=0,
+            fork_attempts=2,
+            last_seen=now - 10,
+            next_attempt_at=now - 50,
         )
-        self._write_state()
-        self.app.state.data["last_probe"] = {"ip": self.ip["value"], "verdict": "works", "at": time.time()}
-        self._resume_stub([
-            {"ok": True, "reason": "ok", "session_id": "ses_forkchild2", "forked": False, "note": "continue delivered"}
-        ])
-
-        self.guard._tick_locked()
-        self.assertEqual(self.resumes, [("ses_forkchild2", False)])
-
-    def test_stuck_session_cooldown_moves_on_to_other_blocked_chats(self) -> None:
-        now = time.time()
-        self._session(sid="ses_stuck00001", attempts=4, last_failure="free-limit", fork_attempts=2, last_seen=now - 20)
-        self._session(sid="ses_next000002", last_seen=now - 10, last_failure="free-limit")
         self._write_state()
         self.app.state.data["last_probe"] = {"ip": self.ip["value"], "verdict": "works", "at": now}
         self._resume_stub([
-            {"ok": True, "reason": "ok", "session_id": "ses_next000002", "forked": False, "note": "continue delivered"}
+            {"ok": True, "reason": "ok", "session_id": "ses_root00001", "forked": False, "note": "continue delivered"}
         ])
 
         self.guard._tick_locked()
-        self.assertEqual(self.resumes, [])
-        self.assertIn("two fork attempts", self.app.state.data["guard"]["last_note"].lower())
-        self.assertGreater(self.app.state.data["sessions"]["ses_stuck00001"]["next_attempt_at"], now + 800)
+        self.assertEqual(self.resumes, [("ses_root00001", False)])
+        self.assertEqual(self.app.state.data["sessions"]["ses_forkchild1"]["status"], "blocked")
 
-        # Once the global cooldown ends, the other due chat is handled instead of the stuck one.
-        self.app.state.data["guard"]["backoff_until"] = 0.0
+    def test_pick_session_promotes_blocked_root_over_legacy_fork_child(self) -> None:
+        now = time.time()
+        self._session(sid="ses_root00001", next_attempt_at=now + 120)
+        child = {
+            "id": "ses_forkchild1",
+            "title": "Original (fork #1)",
+            "status": "blocked",
+            "is_fork": True,
+            "fork_of": "ses_root00001",
+            "next_attempt_at": now - 1,
+        }
+        picked = self.guard._pick_session([child])
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked["id"], "ses_root00001")
+        self.assertLessEqual(self.app.state.data["sessions"]["ses_root00001"]["next_attempt_at"], time.time())
+
+    def test_orphan_fork_child_continues_fresh_instead_of_forking(self) -> None:
+        self._session(
+            sid="ses_forkchild2",
+            is_fork=True,
+            fork_of="ses_missingroot",
+            attempts=2,
+            last_failure="free-limit",
+            fork_attempts=0,
+            stale=True,
+            stale_at=time.time() - 5,
+        )
+        self._write_state()
+        self.app.state.data["last_probe"] = {"ip": self.ip["value"], "verdict": "works", "at": time.time()}
+        self._continue_stub([{"ok": True, "session_id": "ses_fresh00003", "title": "Original (fork #1) · continued"}])
+
         self.guard._tick_locked()
-        self.assertEqual(self.resumes, [("ses_next000002", False)])
+        self.assertEqual(self.resumes, [])
+        self.assertEqual(self.continuations, ["ses_forkchild2"])
+        self.assertEqual(self.app.state.data["guard"]["state"], "watching")
+
+    def test_continuation_error_schedules_retry_without_burning(self) -> None:
+        now = time.time()
+        self._session(stale=True, stale_at=now - 10, attempts=2)
+        self._write_state()
+        self.app.state.data["last_probe"] = {"ip": self.ip["value"], "verdict": "works", "at": now}
+        self._handoff_stub([{"ok": False, "reason": "error", "note": "CLI crashed"}])
+        self._hop_stub(True)
+
+        self.guard._tick_locked()
+        self.assertEqual(self.resumes, [])
+        self.assertEqual(self.continuations, ["ses_blocked01"])
+        rec = self.app.state.data["sessions"]["ses_blocked01"]
+        self.assertEqual(rec["status"], "blocked")
+        self.assertEqual(rec["last_failure"], "error")
+        self.assertIn("CLI crashed", rec["note"])
+        self.assertGreater(rec["next_attempt_at"], now + 20)
+        self.assertEqual(self.app.state.data["burned"], {})
+        self.assertEqual(self.hops, [])
+        self.assertEqual(self.app.state.data["stats"]["handoffs_failed"], 1)
+        self.assertEqual(self.app.state.data["stats"]["handoff_attempts"], 1)
+        self.assertEqual(self.app.state.data["stats"]["continuations"], 0)
+        self.assertEqual(self.app.state.data["guard"]["state"], "watching")
+        self.assertEqual(self.app.state.data["guard"]["last_note"], "Fresh continuation failed; will retry")
 
     def test_guard_backfills_fork_lineage_for_legacy_session_records(self) -> None:
         con = create_opencode_db(self.db_path)
@@ -311,25 +406,67 @@ class GuardTests(TempEnvTestCase):
         self.assertEqual(rec["fork_attempts"], 2)
         self.assertEqual(self.resumes, [("ses_legacychild", False)])
 
-    def test_resume_free_limit_without_probe_burns_and_hops(self) -> None:
+    def test_resume_free_limit_without_probe_tries_continuation(self) -> None:
         self.app.settings.update({"probe_before_resume": False})
         self._session()
         self._write_state()
+        self._resume_stub([{"ok": False, "reason": "free-limit", "session_id": "ses_blocked01", "forked": False, "note": "limit"}])
+        self._continue_stub([{"ok": True, "session_id": "ses_fresh00004", "title": "Blocked chat · continued"}])
+
+        self.guard._tick_locked()
+        self.assertEqual(self.resumes, [("ses_blocked01", False)])
+        self.assertEqual(self.continuations, ["ses_blocked01"])
+        self.assertEqual(self.app.state.data["burned"], {})
+        self.assertEqual(self.hops, [])
+        self.assertEqual(self.app.state.data["guard"]["state"], "watching")
+        self.assertEqual(self.app.state.data["guard"]["last_note"], "Session continued in a fresh chat")
+
+    def test_fresh_continuation_free_limit_burns_ip_and_hops(self) -> None:
+        self._session()
+        self._write_state()
+        until = time.time() + 7200
+        old_ip = self.ip["value"]
+        self.app.state.data["last_probe"] = {"ip": old_ip, "verdict": "works", "at": time.time()}
+        self._resume_stub([{"ok": False, "reason": "free-limit", "session_id": "ses_blocked01", "forked": False, "note": "limit"}])
+        self._handoff_stub([{"ok": False, "reason": "free-limit", "back_at": until, "note": "limit"}])
         self._hop_stub(True)
+
+        self.guard._tick_locked()
+        self.assertEqual(self.resumes, [("ses_blocked01", False)])
+        self.assertEqual(self.continuations, ["ses_blocked01"])
+        burned = self.app.state.data["burned"][old_ip]
+        self.assertAlmostEqual(burned["until"], until, places=3)
+        self.assertEqual(burned["reason"], "fresh continuation hit the free limit")
+        self.assertEqual(self.app.state.data["guard"]["consecutive_burned"], 1)
+        self.assertEqual(self.hops, ["fresh continuation hit the free limit"])
+        self.assertNotEqual(self.ip["value"], old_ip)
+        rec = self.app.state.data["sessions"]["ses_blocked01"]
+        self.assertTrue(rec["stale"], "chat proven stale by a working probe stays stale after a spent continuation")
+        self.assertEqual(rec["status"], "blocked")
+        stats = self.app.state.data["stats"]
+        self.assertEqual(stats["handoff_attempts"], 1)
+        self.assertEqual(stats["handoffs_failed"], 1)
+        self.assertEqual(stats["continuations"], 0)
+        self.assertEqual(self.app.state.data["guard"]["state"], "hopping")
+
+    def test_continuation_free_limit_without_working_probe_keeps_session_resumable(self) -> None:
+        self.app.settings.update({"probe_before_resume": False})
+        self._session()
+        self._write_state()
         until = time.time() + 7200
         old_ip = self.ip["value"]
         self._resume_stub([{"ok": False, "reason": "free-limit", "session_id": "ses_blocked01", "forked": False, "note": "limit"}])
-        self.app.state.data["sessions"]["ses_blocked01"]["back_at"] = until
-        self.app.state.save()
+        self._handoff_stub([{"ok": False, "reason": "free-limit", "back_at": until, "note": "limit"}])
+        self._hop_stub(True)
 
         self.guard._tick_locked()
-        burned = self.app.state.data["burned"][old_ip]
-        self.assertAlmostEqual(burned["until"], until, places=3)
-        self.assertEqual(burned["reason"], "resume hit the free limit")
+        self.assertEqual(self.continuations, ["ses_blocked01"])
+        rec = self.app.state.data["sessions"]["ses_blocked01"]
+        self.assertFalse(rec["stale"], "without a working probe, the chat itself is not proven stale")
+        self.assertEqual(rec["stale_at"], 0.0)
+        self.assertEqual(self.hops, ["fresh continuation hit the free limit"])
         self.assertEqual(self.app.state.data["guard"]["consecutive_burned"], 1)
-        self.assertEqual(len(self.hops), 1)
-        self.assertEqual(self.hops[0], "resume hit the free limit")
-        self.assertNotEqual(self.ip["value"], old_ip)
+        self.assertIn(old_ip, self.app.state.data["burned"])
 
     def test_burned_ip_with_auto_hop_off_backs_off(self) -> None:
         self._session()

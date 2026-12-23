@@ -37,7 +37,7 @@
     copy: '<rect x="8" y="8" width="12" height="12" rx="1.5"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8"/>',
     globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.8 3 2.8 15 0 18"/><path d="M12 3c-2.8 3-2.8 15 0 18"/>',
     zap: '<path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/>',
-    fork: '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10"/><path d="M18 9v2a4 4 0 0 1-4 4H6"/>',
+    sparkles: '<path d="M12 3.5 13.7 8l4.5 1.7-4.5 1.7L12 16l-1.7-4.6L5.8 9.7 10.3 8 12 3.5z"/><path d="m18.5 14 .8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2z"/><path d="M5 16.5v3"/><path d="M3.5 18h3"/>',
     trash: '<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/><path d="M10 11v6"/><path d="M14 11v6"/>',
     chevronRight: '<path d="m9 5 7 7-7 7"/>',
     wrench: '<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4 2.5-2.5z"/>',
@@ -282,7 +282,7 @@
       idle: ["IDLE", "dim"],
       watching: ["WATCHING", "ok"],
       probing: ["PROBING", "info"],
-      resuming: ["RESUMING", "info"],
+      resuming: ["RECOVERING", "info"],
       hopping: ["HOPPING", "info"],
       backoff: ["COOLING DOWN", "warn"],
     };
@@ -502,16 +502,16 @@
         <div class="panel-head-copy">
           <div class="eyebrow">Auto recovery</div>
           <h2 class="panel-title">Guard</h2>
-          <div class="panel-sub">Watches OpenCode for free-limit errors and hands sessions off to working quota.</div>
+          <div class="panel-sub">Retries blocked chats once, then continues them in a brand-new chat seeded with compact context.</div>
         </div>
         <div class="panel-actions"><span class="pill pill-${gi.tone}"><span class="dot"></span><span class="pill-text">${esc(gi.label)}</span></span></div>
       </div>
       <div class="guard-metric">
         <div class="metric-number ${blocked === 0 ? "zero" : ""}">${blocked}</div>
-        <div class="metric-label"><strong>Blocked session${blocked === 1 ? "" : "s"}</strong>${blocked ? "waiting for fresh quota" : "nothing waiting"}</div>
+        <div class="metric-label"><strong>Blocked session${blocked === 1 ? "" : "s"}</strong>${blocked ? "waiting for recovery" : "nothing waiting"}</div>
       </div>
-      ${settingRow("auto_resume", "Auto-resume", "Send “continue” once a clean egress is ready.", s.auto_resume)}
-      ${settingRow("probe_before_resume", "Probe first", "Test a fresh probe chat before touching real chats.", s.probe_before_resume)}
+      ${settingRow("auto_resume", "Auto recovery", "Retry the old chat, then continue fresh automatically.", s.auto_resume)}
+      ${settingRow("probe_before_resume", "Probe first", "Test a throwaway probe chat before touching real chats.", s.probe_before_resume)}
       ${settingRow("auto_hop_idle", "Auto-hop", "Rotate WARP or Tor when the current IP is spent.", s.auto_hop_idle)}
       <div class="guard-info">
         <div class="info-row"><span class="info-label">State</span><span class="info-value ${gi.tone === "bad" ? "bad" : gi.tone === "warn" ? "warn" : gi.tone === "ok" ? "ok" : ""}">${esc(note || gi.label)}</span></div>
@@ -530,46 +530,107 @@
     const grid = $("#stats-grid");
     if (!grid) return;
     const s = data.stats || {};
+    const blocked = Number(s.blocked_count) || 0;
+    const active = Number(s.active_sessions) || 0;
+    const resolved = Number(s.resolved_count) || 0;
+    const resumes = Number(s.resumes) || 0;
+    const continuations = Number(s.continuations) || 0;
+    const handedOff = Number(s.handed_off_count) || 0;
+    const handoffsFailed = Number(s.handoffs_failed) || 0;
     const probes = Number(s.probes) || 0;
     const hopsOk = Number(s.hops_ok) || 0;
     const hopsFailed = Number(s.hops_failed) || 0;
+    let handoffSub = "none yet";
+    if (handoffsFailed && handedOff) handoffSub = `${handoffsFailed} failed · ${handedOff} old chat${handedOff === 1 ? "" : "s"} closed`;
+    else if (handoffsFailed) handoffSub = `${handoffsFailed} failed attempt${handoffsFailed === 1 ? "" : "s"}`;
+    else if (handedOff) handoffSub = `${handedOff} old chat${handedOff === 1 ? "" : "s"} retired`;
+    else if (continuations) handoffSub = "compact context carried over";
     const cards = [
       {
         label: "Blocked sessions",
-        value: Number(s.blocked_count) || 0,
-        cls: Number(s.blocked_count) > 0 ? "warn" : "ok",
-        sub: `${Number(s.active_sessions) || 0} session${Number(s.active_sessions) === 1 ? "" : "s"} tracked`,
+        value: blocked,
+        cls: blocked > 0 ? "warn" : "ok",
+        tone: blocked > 0 ? "warn" : "ok",
+        icon: "shield",
+        sub: `${active} session${active === 1 ? "" : "s"} tracked`,
       },
       {
         label: "Resolved",
-        value: Number(s.resolved_count) || 0,
-        cls: Number(s.resolved_count) > 0 ? "ok" : "",
-        sub: `${Number(s.resumes) || 0} resume${Number(s.resumes) === 1 ? "" : "s"} delivered`,
+        value: resolved,
+        cls: resolved > 0 ? "ok" : "",
+        tone: resolved > 0 ? "ok" : "neutral",
+        icon: "check",
+        sub: `${resumes} old-chat resume${resumes === 1 ? "" : "s"} delivered`,
       },
       {
-        label: "Handed off",
-        value: Number(s.handed_off_count) || 0,
-        cls: Number(s.handed_off_count) > 0 ? "amber" : "",
-        sub: `${Number(s.forks) || 0} fork${Number(s.forks) === 1 ? "" : "s"} created`,
+        label: "Continued fresh",
+        value: continuations,
+        cls: continuations > 0 ? "amber" : "",
+        tone: continuations > 0 ? "amber" : "neutral",
+        icon: "sparkles",
+        sub: handoffSub,
       },
       {
         label: "Egress hops",
         value: hopsOk,
         cls: hopsOk > 0 ? "amber" : "",
+        tone: hopsOk > 0 ? "amber" : "neutral",
+        icon: "hop",
         sub: `${hopsFailed} failed · ${data.last_hop_at ? `last ${fmtAgo(data.last_hop_at)}` : "none yet"}`,
       },
       {
         label: "Free probes",
         value: probes,
         cls: "",
+        tone: data.last_probe?.verdict === "works" ? "ok" : data.last_probe?.verdict === "spent" ? "warn" : "neutral",
+        icon: "activity",
         sub: data.last_probe?.verdict ? `${data.last_probe.verdict} · ${fmtAgo(data.last_probe.at)}` : "none yet",
       },
     ];
-    grid.innerHTML = cards.map((c) => `<div class="stat-card">
-      <div class="stat-label">${esc(c.label)}</div>
+    grid.innerHTML = cards.map((c) => `<div class="stat-card tone-${esc(c.tone || "neutral")}">
+      <div class="stat-top">
+        <div class="stat-label">${esc(c.label)}</div>
+        <div class="stat-icon">${icon(c.icon || "info")}</div>
+      </div>
       <div class="stat-value ${c.cls}">${esc(c.value)}</div>
       <div class="stat-sub">${esc(c.sub)}</div>
     </div>`).join("");
+  }
+
+  function handoffContextHtml(ctx) {
+    if (!ctx || typeof ctx !== "object") return "";
+    const usedCompaction = Boolean(ctx.used_compaction);
+    const summaryChars = Number(ctx.summary_chars) || 0;
+    const messageCount = Number(ctx.message_count) || 0;
+    const promptChars = Number(ctx.prompt_chars) || 0;
+    const request = String(ctx.latest_request_excerpt || "").trim();
+    const recent = Array.isArray(ctx.recent_excerpt)
+      ? ctx.recent_excerpt.filter((m) => m && String(m.text || "").trim())
+      : [];
+    if (!usedCompaction && !summaryChars && !messageCount && !promptChars && !request && !recent.length) return "";
+    const chips = [];
+    chips.push(usedCompaction
+      ? `<span class="ctx-chip amber">${icon("layers")} Latest compaction summary</span>`
+      : `<span class="ctx-chip">${icon("activity")} Recent messages only</span>`);
+    if (summaryChars) chips.push(`<span class="ctx-chip">${esc(summaryChars.toLocaleString())} char summary${ctx.summary_truncated ? " · trimmed" : ""}</span>`);
+    if (messageCount) chips.push(`<span class="ctx-chip">${esc(messageCount)} recent message${messageCount === 1 ? "" : "s"}</span>`);
+    if (promptChars) chips.push(`<span class="ctx-chip">${esc(promptChars.toLocaleString())} char seed prompt</span>`);
+    const recentHtml = recent.length ? `<details class="handoff-recent">
+      <summary>${icon("chevronRight")}<span>Inspect ${recent.length} recent message${recent.length === 1 ? "" : "s"} in the seed</span></summary>
+      <div class="handoff-recent-list">${recent.map((m) => `<div class="handoff-msg">
+        <span class="handoff-role ${m.role === "assistant" ? "assistant" : "user"}">${m.role === "assistant" ? "Assistant" : "User"}</span>
+        <span class="handoff-text">${esc(m.text || "")}</span>
+      </div>`).join("")}</div>
+    </details>` : "";
+    return `<div class="handoff-context">
+      <div class="handoff-context-head"><span class="handoff-context-icon">${icon("layers")}</span><span>Context carried into the fresh chat</span></div>
+      <div class="handoff-chips">${chips.join("")}</div>
+      ${request ? `<div class="handoff-request">
+        <div class="handoff-request-label">Latest unanswered request</div>
+        <div class="handoff-request-text">${esc(request)}</div>
+      </div>` : ""}
+      ${recentHtml}
+    </div>`;
   }
 
   function renderSessions(data) {
@@ -585,18 +646,31 @@
     const cards = sessions.map((rec) => {
       const sid = String(rec.id || "");
       const status = String(rec.status || "blocked");
-      const statusLabel = { blocked: "Blocked", resuming: "Resuming", resolved: "Resolved", handed_off: "Handed off" }[status] || status;
-      const statusClass = { blocked: "badge-blocked", resuming: "badge-dim", resolved: "badge-resolved", handed_off: "badge-handed" }[status] || "badge-dim";
+      const isStale = Boolean(rec.stale) && (status === "blocked" || status === "resuming");
+      let statusLabel = { blocked: "Blocked", resuming: "Recovering", resolved: "Resolved", handed_off: "Handed off" }[status] || status;
+      let statusClass = { blocked: "badge-blocked", resuming: "badge-dim", resolved: "badge-resolved", handed_off: "badge-handed" }[status] || "badge-dim";
+      if (isStale) {
+        statusLabel = "Stale chat";
+        statusClass = "badge-stale";
+      }
+      const statusTitle = isStale ? "The old chat is refused even on working quota. Continue fresh to carry on in a new chat." : "";
       const attempts = Number(rec.attempts) || 0;
-      const forks = Number(rec.fork_attempts) || 0;
+      const handoffAttempts = Number(rec.handoff_attempts) || 0;
+      const legacyForks = Number(rec.fork_attempts) || 0;
+      const superseded = status === "handed_off" && /superseded/i.test(String(rec.note || ""));
       const meta = [];
       if (rec.model) meta.push(`<span class="meta-item"><span class="k">Model</span><span class="v mono">${esc(rec.model)}</span></span>`);
-      meta.push(`<span class="meta-item"><span class="k">Attempts</span><span class="v">${attempts}${forks ? ` · ${forks} fork${forks === 1 ? "" : "s"}` : ""}</span></span>`);
+      const attemptParts = [String(attempts)];
+      if (handoffAttempts) attemptParts.push(`${handoffAttempts} continuation${handoffAttempts === 1 ? "" : "s"}`);
+      if (legacyForks) attemptParts.push(`${legacyForks} legacy fork${legacyForks === 1 ? "" : "s"}`);
+      meta.push(`<span class="meta-item"><span class="k">Attempts</span><span class="v">${esc(attemptParts.join(" · "))}</span></span>`);
       if (status === "blocked" || status === "resuming") {
         if (rec.back_at) meta.push(`<span class="meta-item"><span class="k">Resets</span><span class="v">${esc(fmtClock(rec.back_at))}</span></span>`);
         const nextAt = Number(rec.next_attempt_at) || 0;
         if (nextAt > now) meta.push(`<span class="meta-item"><span class="k">Next try</span><span class="v">${esc(fmtUntil(nextAt))}</span></span>`);
         else meta.push(`<span class="meta-item"><span class="k">Next try</span><span class="v">due now</span></span>`);
+      } else if (status === "handed_off" && rec.resolved_at) {
+        meta.push(`<span class="meta-item"><span class="k">${superseded ? "Closed" : "Continued"}</span><span class="v">${esc(fmtAgo(rec.resolved_at))}</span></span>`);
       }
       meta.push(`<span class="meta-item"><span class="k">Seen</span><span class="v">${rec.last_seen ? esc(fmtAgo(rec.last_seen)) : "—"}</span></span>`);
 
@@ -604,32 +678,58 @@
       if (status === "blocked" || status === "resuming") {
         note = rec.note || "Free usage limit reached. Waiting for a fresh egress or reset.";
       } else if (status === "handed_off") {
-        note = rec.handoff_to ? `Handed off to forked chat ${rec.handoff_to}.` : (rec.note || "Handed off to a forked chat.");
+        note = superseded
+          ? "Superseded — the original chat already continues in a fresh chat. No duplicate handoff needed."
+          : `Old chat retired. Continue in “${rec.handoff_title || "the fresh chat"}”.`;
       } else {
         note = rec.note || "Continue delivered.";
       }
-      const noteClass = status === "resolved" ? "ok" : status === "handed_off" ? "info" : "";
+      let noteClass = "";
+      if (status === "resolved") noteClass = "ok";
+      else if (status === "handed_off") noteClass = superseded ? "muted" : "handoff";
+      else if (isStale) noteClass = "stale";
+
+      let handoffHtml = "";
+      if (status === "handed_off" && (rec.handoff_to || rec.handoff_title)) {
+        const targetId = String(rec.handoff_to || "");
+        const targetTitle = String(rec.handoff_title || "Fresh continuation chat");
+        handoffHtml = `<div class="handoff-box ${superseded ? "is-superseded" : ""}">
+          <div class="handoff-head">
+            <div class="handoff-kicker">${icon(superseded ? "link" : "sparkles")}<span>${superseded ? "Covered by the original chat's continuation" : "Fresh continuation chat"}</span></div>
+            <span class="badge badge-handed">${superseded ? "Superseded" : "New chat"}</span>
+          </div>
+          <div class="handoff-target">
+            <div class="handoff-target-title">${esc(targetTitle)}</div>
+            ${targetId ? `<div class="handoff-target-id">${esc(targetId)}</div>` : ""}
+          </div>
+          ${superseded ? "" : handoffContextHtml(rec.handoff_context)}
+        </div>`;
+      }
 
       let actions = "";
       if (status === "blocked" || status === "resuming") {
         const disabled = !canClick || busy ? "disabled" : "";
-        actions = `<button class="btn btn-amber btn-sm" type="button" data-action="resume" data-sid="${esc(sid)}" ${disabled}>${icon("play")} Resume now</button>
-          <button class="btn btn-sm" type="button" data-action="fork" data-sid="${esc(sid)}" ${disabled} title="Start a forked chat from this session and send continue">${icon("fork")} Fork &amp; resume</button>
+        const continueTitle = isStale
+          ? "The old chat was already refused on working quota. Open a fresh chat seeded with its compacted context."
+          : "Open a brand-new chat seeded with this chat's compacted context and latest unanswered request.";
+        actions = `<button class="btn btn-amber btn-sm btn-continue" type="button" data-action="continue" data-sid="${esc(sid)}" ${disabled} title="${esc(continueTitle)}">${icon("sparkles")} Continue fresh</button>
+          <button class="btn btn-sm" type="button" data-action="resume" data-sid="${esc(sid)}" ${disabled} title="Retry the old chat once. If it still reports the free limit, CouchHop continues it in a fresh chat.">${icon("play")} Retry old chat</button>
           <button class="btn btn-ghost btn-sm" type="button" data-action="dismiss" data-sid="${esc(sid)}" ${canClick ? "" : "disabled"}>${icon("trash")} Dismiss</button>`;
       } else {
         actions = `<button class="btn btn-ghost btn-sm" type="button" data-action="dismiss" data-sid="${esc(sid)}" ${canClick ? "" : "disabled"}>${icon("trash")} Dismiss</button>`;
       }
 
-      return `<div class="session-card status-${esc(status)}">
+      return `<div class="session-card status-${esc(status)}${isStale ? " is-stale" : ""}">
         <div class="session-top">
           <div class="session-title-wrap">
             <div class="session-title">${esc(rec.title || sid)}</div>
             <div class="session-id">${esc(sid)}</div>
           </div>
-          <span class="badge ${statusClass}">${esc(statusLabel)}</span>
+          <span class="badge ${statusClass}"${statusTitle ? ` title="${esc(statusTitle)}"` : ""}>${esc(statusLabel)}</span>
         </div>
         <div class="session-meta">${meta.join("")}</div>
         <div class="session-note ${noteClass}">${esc(note)}</div>
+        ${handoffHtml}
         <div class="session-actions">${actions}</div>
       </div>`;
     }).join("");
@@ -639,7 +739,7 @@
         <div class="panel-head-copy">
           <div class="eyebrow">Recovery queue</div>
           <h2 class="panel-title">Sessions</h2>
-          <div class="panel-sub">Free-limit hits detected from OpenCode's database and log. Resume directly, or fork a stale chat onto fresh quota.</div>
+          <div class="panel-sub">Free-limit hits from OpenCode's database and log. Old chats get one retry on clean quota; if they still fail, CouchHop continues them in a fresh top-level chat with compact context.</div>
         </div>
         <div class="panel-actions">
           <span class="badge ${blocked ? "badge-blocked" : "badge-dim"}">${blocked} blocked</span>
@@ -648,7 +748,7 @@
       </div>
       ${sessions.length
         ? `<div class="session-list">${cards}</div>`
-        : `<div class="empty-state">${icon("shield")}<div class="empty-title">No blocked sessions</div><div class="empty-desc">CouchHop is watching OpenCode in the background. Free-limit errors will appear here with one-click resume and fork options.</div></div>`}`;
+        : `<div class="empty-state">${icon("shield")}<div class="empty-title">No blocked sessions</div><div class="empty-desc">CouchHop is watching OpenCode in the background. Free-limit errors will appear here with one-click fresh continuation that preserves the latest request.</div></div>`}`;
   }
 
   function renderActivity(data) {
@@ -896,7 +996,7 @@
       <div class="diag-footer">
         <button class="btn btn-sm" type="button" data-action="open-folder" data-which="data">${icon("folder")} Data folder</button>
         <button class="btn btn-ghost btn-sm" type="button" data-action="open-folder" data-which="probe">${icon("folder")} Probe logs</button>
-        <button class="btn btn-ghost btn-sm" type="button" data-action="open-folder" data-which="resume">${icon("folder")} Resume logs</button>
+        <button class="btn btn-ghost btn-sm" type="button" data-action="open-folder" data-which="resume">${icon("folder")} Recovery logs</button>
         <button class="btn btn-ghost btn-sm" type="button" data-action="open-folder" data-which="backups">${icon("folder")} Backups</button>
       </div>`;
   }
@@ -907,8 +1007,8 @@
     if (!data) return;
     const s = data.app.settings || {};
     const checkRows = [
-      ["auto_resume", "Auto-resume sessions", "Send “continue” when a clean egress IP is available."],
-      ["probe_before_resume", "Probe before resuming", "Open a fresh archived probe chat first and only touch real sessions if it has quota."],
+      ["auto_resume", "Auto-recover sessions", "Retry blocked chats when clean egress is ready; continue stale ones in a fresh chat."],
+      ["probe_before_resume", "Probe before recovery", "Open a fresh archived probe chat first and only touch real sessions if it has quota."],
       ["auto_hop_idle", "Auto-hop spent IPs", "Rotate WARP or Tor when the current IP hits the free limit."],
       ["restore_direct_on_exit", "Restore OpenCode on exit", "Remove CouchHop proxy settings from service.json when CouchHop quits."],
       ["probe_cleanup", "Delete probe chats", "Remove the temporary archived probe chat after each test."],
@@ -943,7 +1043,7 @@
           <div class="form-section-title">Timing &amp; limits</div>
           <div class="field-grid">
             ${numField("probe_timeout", "Probe timeout (seconds)", s.probe_timeout, 10, 180)}
-            ${numField("resume_timeout", "Resume timeout (seconds)", s.resume_timeout, 15, 240)}
+            ${numField("resume_timeout", "Recovery timeout (seconds)", s.resume_timeout, 15, 240, "Applies to old-chat retries and fresh continuations.")}
             ${numField("max_hops_without_success", "Spent IPs before a 60s cooldown", s.max_hops_without_success, 1, 10)}
             ${numField("ip_refresh_seconds", "Egress IP refresh (seconds)", s.ip_refresh_seconds, 15, 3600)}
           </div>
@@ -1099,7 +1199,7 @@
     askConfirm({
       title: "Pause protection",
       sub: "OpenCode will return to its normal connection.",
-      body: `<div class="modal-note">CouchHop will remove its proxy settings from <code>service.json</code> and restart OpenCode's background service. Blocked sessions stay in the list so you can resume them later.</div>`,
+      body: `<div class="modal-note">CouchHop will remove its proxy settings from <code>service.json</code> and restart OpenCode's background service. Blocked sessions stay in the list so you can retry or continue them later.</div>`,
       confirmLabel: "Pause & restore direct",
       tone: "danger",
       onConfirm: () => setProtection(false),
@@ -1229,25 +1329,46 @@
     return { message: res.message || "Guard nudged.", tone: res.ok ? "ok" : "warn" };
   }
 
-  async function doResume(sid, fork) {
-    const res = await api("/api/resume", { session_id: sid, fork: Boolean(fork) });
-    const title = res.title || sid;
+  async function doContinue(sid) {
+    const res = await api("/api/continue", { session_id: sid });
+    const oldTitle = res.old_title || res.title || sid;
     if (res.ok) {
+      const newTitle = res.title || "Fresh chat";
       return {
-        message: fork ? `Handed off “${title}” to forked chat ${res.session_id}.` : `Resumed “${title}”.`,
+        message: `Continued “${oldTitle}” in fresh chat “${newTitle}” (${res.session_id || "new chat"}).`,
         tone: "ok",
-        timeout: 7000,
+        timeout: 8000,
       };
     }
     if (res.reason === "free-limit") {
       return {
-        message: fork ? `Fork of “${title}” also hit the free limit.` : `Resume of “${title}” hit the free limit.`,
+        message: `Fresh chat for “${oldTitle}” also hit the free limit.`,
         tone: "warn",
-        timeout: 7000,
+        timeout: 8000,
       };
     }
     return {
-      message: `${fork ? "Fork" : "Resume"} of “${title}” failed: ${res.note || "unknown error"}`,
+      message: `Fresh continuation of “${oldTitle}” failed: ${res.note || "unknown error"}`,
+      tone: "error",
+      timeout: 8000,
+    };
+  }
+
+  async function doResume(sid) {
+    const res = await api("/api/resume", { session_id: sid });
+    const title = res.title || sid;
+    if (res.ok) {
+      return { message: `Resumed the old chat “${title}”.`, tone: "ok", timeout: 7000 };
+    }
+    if (res.reason === "free-limit") {
+      return {
+        message: `Old chat “${title}” still hit the free limit. Use Continue fresh to carry on in a new chat.`,
+        tone: "warn",
+        timeout: 8000,
+      };
+    }
+    return {
+      message: `Old-chat retry of “${title}” failed: ${res.note || "unknown error"}`,
       tone: "error",
       timeout: 8000,
     };
@@ -1291,8 +1412,8 @@
 
   async function doQuickSetting(key, next) {
     const labels = {
-      auto_resume: "Auto-resume",
-      probe_before_resume: "Probe before resume",
+      auto_resume: "Auto recovery",
+      probe_before_resume: "Probe before recovery",
       auto_hop_idle: "Auto-hop",
     };
     const res = await api("/api/settings", { [key]: Boolean(next) });
@@ -1385,11 +1506,11 @@
         runTask(() => doQuickSetting(key, next));
         return;
       }
-      case "resume":
-        runTask(() => doResume(el.dataset.sid || "", false));
+      case "continue":
+        runTask(() => doContinue(el.dataset.sid || ""));
         return;
-      case "fork":
-        runTask(() => doResume(el.dataset.sid || "", true));
+      case "resume":
+        runTask(() => doResume(el.dataset.sid || ""));
         return;
       case "dismiss":
         runTask(() => doDismiss(el.dataset.sid || ""));

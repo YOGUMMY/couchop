@@ -94,6 +94,14 @@ class CouchHopApp:
                 rec = sessions[sid]
                 if rec.get("status") in ("resolved", "handed_off") and now - float(rec.get("resolved_at") or 0) > 24 * 3600:
                     sessions.pop(sid, None)
+            transient = st.get("transient_sessions") or {}
+            for sid in list(transient.keys()):
+                try:
+                    if now - float(transient[sid] or 0) > 3600:
+                        transient.pop(sid, None)
+                except Exception:
+                    transient.pop(sid, None)
+            st["transient_sessions"] = transient
             st["hops"] = list(st.get("hops") or [])[-50:]
             st["handoffs"] = list(st.get("handoffs") or [])[-50:]
             self.state.save()
@@ -173,10 +181,53 @@ class CouchHopApp:
         with self._probe_lock:
             return sid in self._probe_ids
 
+    # ------------------------------------------------------------------ transient handoff sessions
+    def note_transient_session(self, sid: str) -> None:
+        """Ignore a chat that is still being created/verified by a handoff."""
+        if not sid:
+            return
+        now = time.time()
+        with self.state_lock:
+            transient = self.state.data.setdefault("transient_sessions", {})
+            transient[sid] = now
+            for key in [k for k, v in transient.items() if now - float(v or 0) > 3600]:
+                transient.pop(key, None)
+            self.state.save()
+
+    def forget_transient_session(self, sid: str) -> None:
+        if not sid:
+            return
+        with self.state_lock:
+            transient = self.state.data.setdefault("transient_sessions", {})
+            if sid in transient:
+                transient.pop(sid, None)
+                self.state.save()
+
+    def _is_transient_session(self, sid: str) -> bool:
+        if not sid:
+            return False
+        now = time.time()
+        with self.state_lock:
+            transient = self.state.data.get("transient_sessions") or {}
+            stamp = transient.get(sid)
+            if stamp is None:
+                return False
+            try:
+                if now - float(stamp or 0) > 3600:
+                    transient.pop(sid, None)
+                    self.state.save()
+                    return False
+            except (TypeError, ValueError):
+                transient.pop(sid, None)
+                return False
+            return True
+
     def is_ignored_session(self, sid: str, info: dict[str, Any] | None = None) -> bool:
         if not sid:
             return True
         if self._is_probe_id(sid):
+            return True
+        if self._is_transient_session(sid):
             return True
         if info is None:
             info = self.opencode.session_info(sid)
@@ -467,7 +518,15 @@ class CouchHopApp:
                 if due_only and float(rec.get("next_attempt_at") or 0.0) > now:
                     continue
                 out.append(copy.deepcopy(rec))
-        out.sort(key=lambda r: (float(r.get("next_attempt_at") or 0.0), float(r.get("last_seen") or 0.0)))
+        # Original chats come before legacy fork children so one continuation
+        # covers the whole old fork family.
+        out.sort(
+            key=lambda r: (
+                1 if (r.get("is_fork") or r.get("fork_of")) else 0,
+                float(r.get("next_attempt_at") or 0.0),
+                float(r.get("last_seen") or 0.0),
+            )
+        )
         return out
 
     def on_free_limit(
@@ -528,6 +587,24 @@ class CouchHopApp:
             st = self.state.data
             sessions = st.setdefault("sessions", {})
             rec = sessions.get(sid)
+            # Legacy fork children of a chat that already continues in a fresh
+            # top-level chat must never queue a second, duplicate continuation.
+            lineage_parent = str(fork_parent or (rec or {}).get("fork_of") or "").strip()
+            if lineage_parent:
+                root = sessions.get(lineage_parent)
+                if root and root.get("status") == "handed_off":
+                    if rec is not None:
+                        rec["status"] = "handed_off"
+                        rec["handoff_to"] = str(root.get("handoff_to") or "")
+                        rec["handoff_title"] = str(root.get("handoff_title") or "")
+                        rec["note"] = "Superseded by the continuation of the original chat"
+                        rec["resolved_at"] = rec.get("resolved_at") or now
+                        rec["next_attempt_at"] = 0.0
+                        if rec.get("is_fork") or fork_parent:
+                            rec["is_fork"] = True
+                            rec["fork_of"] = lineage_parent
+                        self.state.save()
+                    return
             if rec is None:
                 new_session = True
                 rec = {
@@ -538,10 +615,13 @@ class CouchHopApp:
                     "first_seen": now,
                     "last_seen": now,
                     "attempts": 0,
+                    "handoff_attempts": 0,
                     "fork_attempts": 2 if is_fork else 0,
                     "is_fork": is_fork,
                     "fork_of": fork_parent,
                     "status": "blocked",
+                    "stale": False,
+                    "stale_at": 0.0,
                     "last_failure": "free-limit",
                     "note": "Free usage limit reached",
                     "retry_after_ms": retry,
@@ -549,6 +629,8 @@ class CouchHopApp:
                     "next_attempt_at": now,
                     "resolved_at": 0.0,
                     "handoff_to": "",
+                    "handoff_title": "",
+                    "handoff_context": {},
                 }
                 sessions[sid] = rec
             else:
@@ -568,8 +650,8 @@ class CouchHopApp:
                     if model_str:
                         rec["model"] = model_str
                     if fork_parent or rec.get("is_fork"):
-                        # Forks are a one-generation handoff: never let a forked
-                        # chat create another generation of forks.
+                        # Legacy fork lineage is kept as a marker only; v2.2+
+                        # never creates another fork generation.
                         rec["is_fork"] = True
                         rec["fork_of"] = fork_parent or rec.get("fork_of") or ""
                         rec["fork_attempts"] = max(int(rec.get("fork_attempts") or 0), 2)
@@ -581,9 +663,14 @@ class CouchHopApp:
                     if rec.get("status") == "resolved":
                         rec["status"] = "blocked"
                         rec["attempts"] = 0
+                        rec["handoff_attempts"] = 0
                         rec["fork_attempts"] = 2 if rec.get("is_fork") else 0
+                        rec["stale"] = False
+                        rec["stale_at"] = 0.0
                         rec["resolved_at"] = 0.0
                         rec["handoff_to"] = ""
+                        rec["handoff_title"] = ""
+                        rec["handoff_context"] = {}
                         rec["next_attempt_at"] = now
                     elif rec.get("status") != "resuming":
                         rec["status"] = "blocked"
@@ -591,7 +678,7 @@ class CouchHopApp:
                             rec["next_attempt_at"] = now
             # Never burn the current IP just because an old chat reports a
             # free limit: a live error may be stale or session-specific. The
-            # guard decides via a fresh probe/fork, or the resume outcome burns it.
+            # guard decides via a fresh probe/continuation, or the outcome burns it.
             self.state.save()
         if duplicate:
             return
@@ -602,37 +689,120 @@ class CouchHopApp:
         elif new_session:
             self.events.emit("info", "opencode", f"Found blocked session “{title}” from recent OpenCode history.")
 
+    def _ensure_session_record_locked(self, sid: str) -> dict[str, Any] | None:
+        """Return the state record for sid, creating one from OpenCode's DB if needed."""
+        sessions = self.state.data.setdefault("sessions", {})
+        rec = sessions.get(sid)
+        if rec is not None:
+            return rec
+        info = self.opencode.session_info(sid)
+        if not info:
+            return None
+        fork_parent = str(info.get("fork_session_id") or "").strip()
+        now = time.time()
+        rec = {
+            "id": sid,
+            "title": info.get("title") or sid,
+            "directory": info.get("directory") or "",
+            "model": info.get("model") or "",
+            "first_seen": now,
+            "last_seen": now,
+            "attempts": 0,
+            "handoff_attempts": 0,
+            "fork_attempts": 2 if fork_parent else 0,
+            "is_fork": bool(fork_parent),
+            "fork_of": fork_parent,
+            "status": "blocked",
+            "stale": False,
+            "stale_at": 0.0,
+            "last_failure": "",
+            "note": "",
+            "retry_after_ms": 0,
+            "back_at": 0.0,
+            "resolved_at": 0.0,
+            "handoff_to": "",
+            "handoff_title": "",
+            "handoff_context": {},
+            "next_attempt_at": 0.0,
+        }
+        sessions[sid] = rec
+        return rec
+
+    def _model_for_record(self, rec: dict[str, Any], sid: str, settings: dict[str, Any]) -> str:
+        return (
+            str(rec.get("model") or "")
+            or self.opencode.model_for_session(sid)
+            or str(settings.get("probe_model") or "")
+            or self.opencode.detect_model_from_log()
+        )
+
+    def mark_session_stale(self, sid: str, note: str = "Old chat still reports a free limit on a working egress") -> None:
+        with self.state_lock:
+            rec = (self.state.data.get("sessions") or {}).get(sid)
+            if rec is None:
+                return
+            rec["stale"] = True
+            rec["stale_at"] = time.time()
+            rec["status"] = "blocked"
+            if note:
+                rec["note"] = note
+            self.state.save()
+
+    def _supersede_forks_locked(self, root_sid: str, target_sid: str, target_title: str = "") -> int:
+        """Mark legacy v2.1 fork children as handed off to root's fresh continuation."""
+        sessions = self.state.data.get("sessions") or {}
+        now = time.time()
+        count = 0
+        for child_sid, crec in sessions.items():
+            if child_sid == root_sid or not isinstance(crec, dict):
+                continue
+            if str(crec.get("fork_of") or "") != root_sid:
+                continue
+            if crec.get("status") not in ("blocked", "resuming"):
+                continue
+            crec["status"] = "handed_off"
+            crec["handoff_to"] = target_sid
+            crec["handoff_title"] = target_title
+            crec["resolved_at"] = now
+            crec["last_failure"] = ""
+            crec["stale"] = False
+            crec["stale_at"] = 0.0
+            crec["note"] = "Superseded by the continuation of the original chat"
+            crec["next_attempt_at"] = 0.0
+            count += 1
+        return count
+
+    def supersede_legacy_forks(self) -> int:
+        with self.state_lock:
+            sessions = self.state.data.get("sessions") or {}
+            total = 0
+            for root_sid, root in list(sessions.items()):
+                if not isinstance(root, dict) or root.get("status") != "handed_off":
+                    continue
+                target = str(root.get("handoff_to") or "")
+                if not target:
+                    continue
+                total += self._supersede_forks_locked(root_sid, target, str(root.get("handoff_title") or ""))
+            if total:
+                self.state.save()
+            return total
+
     def resume_session(self, sid: str, fork: bool = False, manual: bool = False) -> dict[str, Any]:
+        if fork:
+            # Backward compatibility: v2.1 "fork" is replaced by a fresh continuation.
+            return self.continue_session(sid, manual=manual)
         if not self.proxy.running:
             return {"ok": False, "reason": "error", "note": "Local proxy is not running.", "session_id": sid, "forked": False}
         settings = self.settings.all()
         with self.state_lock:
-            rec = copy.deepcopy((self.state.data.get("sessions") or {}).get(sid) or {})
-        if not rec:
-            info = self.opencode.session_info(sid)
-            if not info:
+            rec = self._ensure_session_record_locked(sid)
+            if rec is None:
                 return {"ok": False, "reason": "error", "note": "Session was not found in OpenCode's database.", "session_id": sid, "forked": False}
-            fork_parent = str(info.get("fork_session_id") or "").strip()
-            rec = {
-                "id": sid,
-                "title": info.get("title") or sid,
-                "directory": info.get("directory") or "",
-                "model": info.get("model") or "",
-                "first_seen": time.time(),
-                "last_seen": time.time(),
-                "attempts": 0,
-                "fork_attempts": 2 if fork_parent else 0,
-                "is_fork": bool(fork_parent),
-                "fork_of": fork_parent,
-                "status": "blocked",
-                "last_failure": "",
-                "note": "",
-                "next_attempt_at": 0.0,
-            }
+            rec = copy.deepcopy(rec)
         title = str(rec.get("title") or sid)
-        model = str(rec.get("model") or "") or self.opencode.model_for_session(sid) or str(settings.get("probe_model") or "") or self.opencode.detect_model_from_log()
-        self.events.emit("info", "resume", ("Forking and continuing" if fork else "Resuming") + f" “{title}”…")
-        result = self.opencode.resume_session(sid, model, self.proxy.port, fork=fork, timeout=float(settings.get("resume_timeout", 60)))
+        model = self._model_for_record(rec, sid, settings)
+        self.events.emit("info", "resume", f"Trying old chat “{title}”…")
+        result = self.opencode.resume_session(sid, model, self.proxy.port, fork=False, timeout=float(settings.get("resume_timeout", 60)))
         now = time.time()
         with self.state_lock:
             st = self.state.data
@@ -640,61 +810,164 @@ class CouchHopApp:
             cur = sessions.setdefault(sid, rec)
             cur["attempts"] = int(cur.get("attempts") or 0) + 1
             cur["last_attempt_at"] = now
+            cur.setdefault("handoff_attempts", 0)
             if model:
                 cur["model"] = model
             stats = st.setdefault("stats", {})
             guard = st.setdefault("guard", {})
             if result.get("ok"):
                 guard["consecutive_burned"] = 0
-                if result.get("forked"):
-                    new_sid = str(result.get("session_id") or "")
-                    cur["status"] = "handed_off"
-                    cur["handoff_to"] = new_sid
-                    cur["resolved_at"] = now
-                    cur["last_failure"] = ""
-                    cur["note"] = "Handed off to a forked chat"
-                    cur["next_attempt_at"] = 0.0
-                    handoffs = list(st.get("handoffs") or [])
-                    handoffs.append({"old": sid, "new": new_sid, "at": now})
-                    st["handoffs"] = handoffs[-50:]
-                    stats["forks"] = int(stats.get("forks") or 0) + 1
-                else:
-                    cur["status"] = "resolved"
-                    cur["resolved_at"] = now
-                    cur["last_failure"] = ""
-                    cur["note"] = result.get("note") or "continue delivered"
-                    cur["next_attempt_at"] = 0.0
-                    stats["resumes"] = int(stats.get("resumes") or 0) + 1
+                cur["status"] = "resolved"
+                cur["resolved_at"] = now
+                cur["last_failure"] = ""
+                cur["stale"] = False
+                cur["note"] = result.get("note") or "continue delivered"
+                cur["next_attempt_at"] = 0.0
+                stats["resumes"] = int(stats.get("resumes") or 0) + 1
             else:
                 reason = str(result.get("reason") or "error")
                 cur["last_failure"] = reason
                 cur["note"] = str(result.get("note") or "resume failed")
                 cur["status"] = "blocked"
                 if reason == "free-limit":
-                    if fork:
-                        cur["fork_attempts"] = int(cur.get("fork_attempts") or 0) + 1
-                        cur["next_attempt_at"] = now + 60.0
-                    else:
-                        cur["next_attempt_at"] = now + 5.0
+                    cur["next_attempt_at"] = now + 5.0
                 else:
                     cur["next_attempt_at"] = now + 30.0
             self.state.save()
         if result.get("ok"):
-            if result.get("forked"):
-                self.events.emit("ok", "resume", f"Handed off “{title}” to forked chat {result.get('session_id')}.")
-            else:
-                self.events.emit("ok", "resume", f"Resumed “{title}”.")
+            self.events.emit("ok", "resume", f"Resumed “{title}”.")
             self.wake_guard()
         elif result.get("reason") == "free-limit":
-            if fork:
-                self.events.emit("warn", "resume", f"Fork of “{title}” also hit the free limit.")
-            else:
-                self.events.emit("warn", "resume", f"Resume of “{title}” hit the free limit.")
+            self.events.emit("warn", "resume", f"Old chat “{title}” still hit the free limit.")
             if self.state.data.get("protection"):
                 self.wake_guard()
         else:
             self.events.emit("warn", "resume", f"Resume of “{title}” failed: {result.get('note') or 'unknown error'}")
+        result["forked"] = False
         result["title"] = title
+        return result
+
+    def continue_session(self, sid: str, manual: bool = False) -> dict[str, Any]:
+        """Hand a blocked/stale chat off to a brand-new top-level continuation chat."""
+        if not self.proxy.running:
+            return {
+                "ok": False,
+                "reason": "error",
+                "note": "Local proxy is not running.",
+                "session_id": sid,
+                "handoff": True,
+                "forked": False,
+                "title": "",
+            }
+        settings = self.settings.all()
+        with self.state_lock:
+            rec = self._ensure_session_record_locked(sid)
+            if rec is None:
+                return {
+                    "ok": False,
+                    "reason": "error",
+                    "note": "Session was not found in OpenCode's database.",
+                    "session_id": sid,
+                    "handoff": True,
+                    "forked": False,
+                    "title": "",
+                }
+            rec = copy.deepcopy(rec)
+        title = str(rec.get("title") or sid)
+        model = self._model_for_record(rec, sid, settings)
+        self.events.emit("info", "handoff", f"Creating a fresh continuation chat for “{title}”…")
+        result = self.opencode.handoff_session(
+            sid, model, self.proxy.port, timeout=float(settings.get("resume_timeout", 60))
+        )
+        now = time.time()
+        with self.state_lock:
+            st = self.state.data
+            sessions = st.setdefault("sessions", {})
+            cur = sessions.setdefault(sid, rec)
+            cur["attempts"] = int(cur.get("attempts") or 0) + 1
+            cur["handoff_attempts"] = int(cur.get("handoff_attempts") or 0) + 1
+            cur["last_attempt_at"] = now
+            cur["last_handoff_at"] = now
+            if model:
+                cur["model"] = model
+            stats = st.setdefault("stats", {})
+            stats["handoff_attempts"] = int(stats.get("handoff_attempts") or 0) + 1
+            guard = st.setdefault("guard", {})
+            if result.get("ok"):
+                new_sid = str(result.get("session_id") or "")
+                ctx = copy.deepcopy(result.get("context") or {})
+                new_title = str(result.get("title") or "")
+                cur["status"] = "handed_off"
+                cur["handoff_to"] = new_sid
+                cur["handoff_title"] = new_title
+                cur["handoff_context"] = ctx
+                cur["resolved_at"] = now
+                cur["last_failure"] = ""
+                cur["stale"] = False
+                cur["stale_at"] = 0.0
+                cur["note"] = "Continued in a fresh chat"
+                cur["next_attempt_at"] = 0.0
+                superseded = self._supersede_forks_locked(sid, new_sid, new_title)
+                handoffs = list(st.get("handoffs") or [])
+                handoffs.append(
+                    {
+                        "old": sid,
+                        "new": new_sid,
+                        "at": now,
+                        "kind": "continuation",
+                        "old_title": title,
+                        "title": new_title,
+                        "manual": bool(manual),
+                        "elapsed": float(result.get("elapsed") or 0.0),
+                        "legacy_forks_superseded": superseded,
+                        "context": ctx,
+                    }
+                )
+                st["handoffs"] = handoffs[-50:]
+                stats["continuations"] = int(stats.get("continuations") or 0) + 1
+                guard["consecutive_burned"] = 0
+            else:
+                reason = str(result.get("reason") or "error")
+                cur["last_failure"] = reason
+                cur["note"] = str(result.get("note") or "fresh continuation failed")
+                cur["status"] = "blocked"
+                stats["handoffs_failed"] = int(stats.get("handoffs_failed") or 0) + 1
+                if reason == "free-limit":
+                    cur["stale"] = True
+                    cur["stale_at"] = now
+                    cur["next_attempt_at"] = now + 5.0
+                    back_at = float(result.get("back_at") or 0.0) or next_utc_midnight(now)
+                    cur_ip = str(st.get("current_ip") or "")
+                    guard["consecutive_burned"] = int(guard.get("consecutive_burned") or 0) + 1
+                    if cur_ip:
+                        # burn_ip takes the same RLock and saves state.
+                        self.burn_ip(cur_ip, back_at, "fresh continuation hit the free limit", sid)
+                else:
+                    cur["next_attempt_at"] = now + 30.0
+            self.state.save()
+        old_title = title
+        new_title = str(result.get("title") or "")
+        if result.get("ok"):
+            self.events.emit(
+                "ok",
+                "handoff",
+                f"Continued “{old_title}” in fresh chat “{new_title}” ({result.get('session_id')}).",
+            )
+            self.wake_guard()
+        elif result.get("reason") == "free-limit":
+            self.events.emit("warn", "handoff", f"Fresh chat for “{old_title}” also hit the free limit.")
+            if self.state.data.get("protection"):
+                self.wake_guard()
+        else:
+            self.events.emit(
+                "warn",
+                "handoff",
+                f"Fresh continuation of “{old_title}” failed: {result.get('note') or 'unknown error'}",
+            )
+        result["handoff"] = True
+        result["forked"] = False
+        result["old_title"] = old_title
+        result.setdefault("title", new_title)
         return result
 
     def dismiss_session(self, sid: str) -> dict[str, Any]:
@@ -999,7 +1272,13 @@ class CouchHopApp:
             r = copy.deepcopy(rec)
             r.setdefault("status", "blocked")
             r.setdefault("attempts", 0)
+            r.setdefault("handoff_attempts", 0)
             r.setdefault("fork_attempts", 0)
+            r.setdefault("stale", False)
+            r.setdefault("stale_at", 0.0)
+            r.setdefault("handoff_to", "")
+            r.setdefault("handoff_title", "")
+            r.setdefault("handoff_context", {})
             sessions.append(r)
         order = {"blocked": 0, "resuming": 1, "handed_off": 2, "resolved": 3}
         sessions.sort(key=lambda r: (order.get(r.get("status"), 9), -float(r.get("last_seen") or 0.0)))
@@ -1011,6 +1290,10 @@ class CouchHopApp:
         resolved_count = sum(1 for r in sessions if r.get("status") == "resolved")
         handed_off_count = sum(1 for r in sessions if r.get("status") == "handed_off")
         stats = dict(st.get("stats") or {})
+        stats.setdefault("continuations", 0)
+        stats.setdefault("handoff_attempts", 0)
+        stats.setdefault("handoffs_failed", 0)
+        stats.setdefault("forks", 0)
         stats.update(
             blocked_count=blocked_count,
             resolved_count=resolved_count,

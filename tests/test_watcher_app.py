@@ -370,5 +370,402 @@ class AppFreeLimitTests(TempEnvTestCase):
         self.assertEqual(snap["egress"]["burned_count"], 1)
 
 
+class ContinuationAppTests(TempEnvTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.con = create_opencode_db(self.db_path)
+        self.addCleanup(self.con.close)
+        self.app = self.make_app(start_proxy=True)
+        self.app.settings.update({"probe_before_resume": True, "auto_hop_idle": True})
+        self.app.state.data["current_ip"] = "203.0.113.9"
+        self.app.state.data["current_ip_at"] = time.time()
+        self.app.state.save()
+
+    def _add_chat(self, sid: str, title: str = "Original", **kwargs) -> None:
+        add_session(self.con, sid, title, "C:/work/project", model_json(), **kwargs)
+
+    def _record(self, sid: str, **overrides) -> None:
+        now = time.time()
+        rec = {
+            "id": sid,
+            "title": "Original",
+            "directory": "C:/work/project",
+            "model": "opencode/demo#max",
+            "first_seen": now - 100,
+            "last_seen": now - 10,
+            "attempts": 0,
+            "handoff_attempts": 0,
+            "fork_attempts": 0,
+            "is_fork": False,
+            "fork_of": "",
+            "status": "blocked",
+            "stale": False,
+            "stale_at": 0.0,
+            "last_failure": "free-limit",
+            "note": "Free usage limit reached",
+            "retry_after_ms": 3600000,
+            "back_at": now + 3600,
+            "next_attempt_at": now - 1,
+            "resolved_at": 0.0,
+            "handoff_to": "",
+            "handoff_title": "",
+            "handoff_context": {},
+        }
+        rec.update(overrides)
+        self.app.state.data.setdefault("sessions", {})[sid] = rec
+        self.app.state.save()
+
+    def _handoff_stub(self, outcomes: list[dict]) -> list[tuple]:
+        calls: list[tuple] = []
+        results = iter(outcomes)
+
+        def handoff_session(sid: str, model: str, port: int, timeout: float = 60.0):
+            calls.append((sid, model, port, timeout))
+            try:
+                result = next(results)
+            except StopIteration:
+                result = {"ok": False, "reason": "error", "note": "no more stub outcomes"}
+            out = {
+                "ok": False,
+                "reason": "error",
+                "handoff": True,
+                "session_id": "",
+                "old_session_id": sid,
+                "title": "",
+                "context": {},
+                "note": "",
+                "elapsed": 1.0,
+            }
+            out.update(result)
+            return out
+
+        self.app.opencode.handoff_session = handoff_session  # type: ignore[method-assign]
+        return calls
+
+    def test_continue_session_success_records_handoff_context_and_supersedes_legacy_forks(self) -> None:
+        self._add_chat("ses_root000001", "Original")
+        self._add_chat("ses_fork000001", "Original (fork #1)", fork_session_id="ses_root000001")
+        self._add_chat("ses_fork000002", "Original (fork #2)", fork_session_id="ses_root000001")
+        self._record("ses_root000001", title="Original", attempts=2, stale=True, stale_at=time.time() - 5)
+        self._record("ses_fork000001", title="Original (fork #1)", is_fork=True, fork_of="ses_root000001", fork_attempts=2, attempts=2)
+        self._record("ses_fork000002", title="Original (fork #2)", is_fork=True, fork_of="ses_root000001", fork_attempts=2, attempts=2)
+        ctx = {
+            "used_compaction": True,
+            "compaction_seq": 30648,
+            "summary_chars": 8029,
+            "summary_truncated": False,
+            "message_count": 1,
+            "latest_request_chars": 120,
+            "latest_request_excerpt": "okay lets try and implement the same thing but with LEAGUES",
+            "recent_excerpt": [{"role": "user", "text": "okay lets try and implement the same thing but with LEAGUES"}],
+            "prompt_chars": 9676,
+        }
+        calls = self._handoff_stub(
+            [
+                {
+                    "ok": True,
+                    "reason": "ok",
+                    "session_id": "ses_new0000001",
+                    "title": "Original · continued",
+                    "context": ctx,
+                    "elapsed": 5.34,
+                }
+            ]
+        )
+
+        res = self.app.continue_session("ses_root000001", manual=True)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["handoff"])
+        self.assertFalse(res["forked"])
+        self.assertEqual(res["session_id"], "ses_new0000001")
+        self.assertEqual(res["title"], "Original · continued")
+        self.assertEqual(res["old_title"], "Original")
+        self.assertEqual(res["old_session_id"], "ses_root000001")
+        self.assertEqual(calls, [("ses_root000001", "opencode/demo#max", self.app.proxy.port, 60.0)])
+
+        root = self.app.state.data["sessions"]["ses_root000001"]
+        self.assertEqual(root["status"], "handed_off")
+        self.assertEqual(root["handoff_to"], "ses_new0000001")
+        self.assertEqual(root["handoff_title"], "Original · continued")
+        self.assertEqual(root["handoff_context"], ctx)
+        self.assertEqual(root["note"], "Continued in a fresh chat")
+        self.assertEqual(root["last_failure"], "")
+        self.assertFalse(root["stale"])
+        self.assertEqual(root["stale_at"], 0.0)
+        self.assertEqual(root["next_attempt_at"], 0.0)
+        self.assertEqual(root["attempts"], 3)
+        self.assertEqual(root["handoff_attempts"], 1)
+        self.assertGreater(root["last_handoff_at"], 0)
+        self.assertGreater(root["resolved_at"], 0)
+
+        for child_sid in ("ses_fork000001", "ses_fork000002"):
+            child = self.app.state.data["sessions"][child_sid]
+            self.assertEqual(child["status"], "handed_off")
+            self.assertEqual(child["handoff_to"], "ses_new0000001")
+            self.assertEqual(child["handoff_title"], "Original · continued")
+            self.assertIn("superseded", child["note"].lower())
+            self.assertEqual(child["next_attempt_at"], 0.0)
+            self.assertFalse(child["stale"])
+
+        stats = self.app.state.data["stats"]
+        self.assertEqual(stats["continuations"], 1)
+        self.assertEqual(stats["handoff_attempts"], 1)
+        self.assertEqual(stats["handoffs_failed"], 0)
+        self.assertEqual(stats["forks"], 0)
+        self.assertEqual(self.app.state.data["guard"]["consecutive_burned"], 0)
+        handoffs = self.app.state.data["handoffs"]
+        self.assertEqual(len(handoffs), 1)
+        entry = handoffs[0]
+        self.assertEqual(entry["old"], "ses_root000001")
+        self.assertEqual(entry["new"], "ses_new0000001")
+        self.assertEqual(entry["kind"], "continuation")
+        self.assertEqual(entry["old_title"], "Original")
+        self.assertEqual(entry["title"], "Original · continued")
+        self.assertTrue(entry["manual"])
+        self.assertAlmostEqual(entry["elapsed"], 5.34)
+        self.assertEqual(entry["legacy_forks_superseded"], 2)
+        self.assertEqual(entry["context"], ctx)
+        events = [e for e in self.app.events.recent(50) if e["kind"] == "handoff"]
+        self.assertTrue(any(e["level"] == "ok" and "Original · continued" in e["message"] for e in events))
+        self.assertTrue(self.app.guard._wake.is_set())
+
+    def test_continue_session_free_limit_burns_ip_and_counts_failure(self) -> None:
+        self._add_chat("ses_root000002", "Blocked")
+        self._record("ses_root000002", title="Blocked", stale=True, stale_at=time.time() - 10)
+        until = time.time() + 7200
+        self._handoff_stub(
+            [
+                {
+                    "ok": False,
+                    "reason": "free-limit",
+                    "note": "fresh chat hit the free usage limit",
+                    "title": "Blocked · continued",
+                    "session_id": "",
+                    "back_at": until,
+                }
+            ]
+        )
+
+        res = self.app.continue_session("ses_root000002", manual=True)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "free-limit")
+        self.assertTrue(res["handoff"])
+        self.assertFalse(res["forked"])
+        self.assertEqual(res["title"], "Blocked · continued")
+        self.assertEqual(res["old_title"], "Blocked")
+
+        rec = self.app.state.data["sessions"]["ses_root000002"]
+        self.assertEqual(rec["status"], "blocked")
+        self.assertTrue(rec["stale"])
+        self.assertGreater(rec["stale_at"], 0)
+        self.assertEqual(rec["last_failure"], "free-limit")
+        self.assertEqual(rec["note"], "fresh chat hit the free usage limit")
+        self.assertGreater(rec["next_attempt_at"], time.time() + 1)
+        self.assertLess(rec["next_attempt_at"], time.time() + 10)
+        self.assertEqual(rec["handoff_attempts"], 1)
+        self.assertEqual(rec["attempts"], 1)
+        self.assertGreater(rec["last_handoff_at"], 0)
+
+        stats = self.app.state.data["stats"]
+        self.assertEqual(stats["handoffs_failed"], 1)
+        self.assertEqual(stats["handoff_attempts"], 1)
+        self.assertEqual(stats["continuations"], 0)
+        burned = self.app.state.data["burned"]["203.0.113.9"]
+        self.assertAlmostEqual(burned["until"], until, places=3)
+        self.assertEqual(burned["reason"], "fresh continuation hit the free limit")
+        self.assertEqual(burned["session"], "ses_root000002")
+        self.assertEqual(self.app.state.data["guard"]["consecutive_burned"], 1)
+        events = [e for e in self.app.events.recent(50) if e["kind"] == "handoff"]
+        self.assertTrue(any(e["level"] == "warn" and "also hit the free limit" in e["message"] for e in events))
+
+    def test_continue_session_error_schedules_retry_without_burning(self) -> None:
+        self._add_chat("ses_root000003", "Blocked")
+        self._record("ses_root000003", title="Blocked")
+        self._handoff_stub(
+            [
+                {
+                    "ok": False,
+                    "reason": "error",
+                    "note": "no fresh chat was created in time",
+                    "title": "Blocked · continued",
+                    "session_id": "",
+                }
+            ]
+        )
+        before = time.time()
+        res = self.app.continue_session("ses_root000003", manual=True)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "error")
+        self.assertEqual(res["title"], "Blocked · continued")
+        self.assertEqual(res["old_title"], "Blocked")
+        rec = self.app.state.data["sessions"]["ses_root000003"]
+        self.assertEqual(rec["status"], "blocked")
+        self.assertEqual(rec["last_failure"], "error")
+        self.assertIn("no fresh chat", rec["note"])
+        self.assertFalse(rec["stale"])
+        self.assertGreaterEqual(rec["next_attempt_at"], before + 29)
+        self.assertEqual(self.app.state.data["burned"], {})
+        self.assertEqual(self.app.state.data["guard"]["consecutive_burned"], 0)
+        stats = self.app.state.data["stats"]
+        self.assertEqual(stats["handoffs_failed"], 1)
+        self.assertEqual(stats["handoff_attempts"], 1)
+        self.assertEqual(stats["continuations"], 0)
+        events = [e for e in self.app.events.recent(50) if e["kind"] == "handoff"]
+        self.assertTrue(any(e["level"] == "warn" and "Fresh continuation of “Blocked” failed" in e["message"] for e in events))
+
+    def test_resume_session_fork_true_delegates_to_fresh_continuation(self) -> None:
+        self._add_chat("ses_root000012", "Original")
+        self._record("ses_root000012", title="Original")
+        calls = self._handoff_stub(
+            [
+                {
+                    "ok": True,
+                    "reason": "ok",
+                    "session_id": "ses_new0000012",
+                    "title": "Original · continued",
+                    "context": {},
+                    "elapsed": 1.0,
+                }
+            ]
+        )
+        res = self.app.resume_session("ses_root000012", fork=True, manual=True)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["handoff"])
+        self.assertFalse(res["forked"])
+        self.assertEqual(len(calls), 1)
+        rec = self.app.state.data["sessions"]["ses_root000012"]
+        self.assertEqual(rec["status"], "handed_off")
+        self.assertEqual(rec["handoff_to"], "ses_new0000012")
+        self.assertEqual(self.app.state.data["stats"]["continuations"], 1)
+        self.assertEqual(self.app.state.data["stats"]["forks"], 0)
+
+    def test_continue_session_requires_running_proxy_and_known_session(self) -> None:
+        self.app.proxy.stop()
+        res = self.app.continue_session("ses_root000013")
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["handoff"])
+        self.assertFalse(res["forked"])
+        self.assertIn("proxy", res["note"].lower())
+        self.app.proxy.start()
+        res = self.app.continue_session("ses_missing")
+        self.assertFalse(res["ok"])
+        self.assertIn("not found", res["note"].lower())
+
+    def test_supersede_legacy_forks_marks_only_blocked_children_of_handed_off_roots(self) -> None:
+        now = time.time()
+        self._record("ses_root000004", status="handed_off", handoff_to="ses_new0000004", handoff_title="Root · continued", resolved_at=now)
+        self._record("ses_child000004a", is_fork=True, fork_of="ses_root000004", status="blocked", stale=True, stale_at=now - 5)
+        self._record("ses_child000004b", is_fork=True, fork_of="ses_root000004", status="resuming")
+        self._record("ses_child000004c", is_fork=True, fork_of="ses_root000004", status="resolved", note="continue delivered")
+        self._record("ses_child000004d", is_fork=True, fork_of="ses_root000004", status="handed_off", handoff_to="ses_other")
+        self._record("ses_root000005", status="blocked")
+        self._record("ses_child000005a", is_fork=True, fork_of="ses_root000005", status="blocked")
+
+        self.assertEqual(self.app.supersede_legacy_forks(), 2)
+        for sid in ("ses_child000004a", "ses_child000004b"):
+            rec = self.app.state.data["sessions"][sid]
+            self.assertEqual(rec["status"], "handed_off")
+            self.assertEqual(rec["handoff_to"], "ses_new0000004")
+            self.assertEqual(rec["handoff_title"], "Root · continued")
+            self.assertIn("superseded", rec["note"].lower())
+            self.assertEqual(rec["next_attempt_at"], 0.0)
+            self.assertFalse(rec["stale"])
+            self.assertEqual(rec["stale_at"], 0.0)
+            self.assertGreater(rec["resolved_at"], 0)
+        self.assertEqual(self.app.state.data["sessions"]["ses_child000004c"]["note"], "continue delivered")
+        self.assertEqual(self.app.state.data["sessions"]["ses_child000004d"]["handoff_to"], "ses_other")
+        self.assertEqual(self.app.state.data["sessions"]["ses_child000005a"]["status"], "blocked")
+        self.assertEqual(self.app.supersede_legacy_forks(), 0)
+
+    def test_on_free_limit_does_not_queue_legacy_fork_children_of_handed_off_root(self) -> None:
+        self._add_chat("ses_root000006", "Original")
+        self._add_chat("ses_child000006", "Original (fork #1)", fork_session_id="ses_root000006")
+        self._add_chat("ses_child000007", "Original (fork #2)", fork_session_id="ses_root000006")
+        self._record(
+            "ses_root000006",
+            title="Original",
+            status="handed_off",
+            handoff_to="ses_new0000006",
+            handoff_title="Original · continued",
+            resolved_at=time.time(),
+        )
+        self._record(
+            "ses_child000006",
+            title="Original (fork #1)",
+            is_fork=True,
+            fork_of="ses_root000006",
+            status="blocked",
+            last_seen=123.0,
+        )
+        created = int(time.time() * 1000)
+        self.app.on_free_limit("ses_child000006", 3600000, source="db", live=True, model="opencode/demo#max", created_ms=created)
+        rec = self.app.state.data["sessions"]["ses_child000006"]
+        self.assertEqual(rec["status"], "handed_off")
+        self.assertEqual(rec["handoff_to"], "ses_new0000006")
+        self.assertEqual(rec["handoff_title"], "Original · continued")
+        self.assertIn("superseded", rec["note"].lower())
+        self.assertEqual(rec["next_attempt_at"], 0.0)
+        self.assertEqual(rec["last_seen"], 123.0)
+
+        self.app.on_free_limit("ses_child000007", 3600000, source="db", live=True, model="opencode/demo#max", created_ms=created)
+        self.assertNotIn("ses_child000007", self.app.state.data["sessions"])
+
+    def test_transient_sessions_are_ignored_pruned_and_forgotten(self) -> None:
+        self._add_chat("ses_tmp0000001", "Handoff target")
+        self.app.note_transient_session("ses_tmp0000001")
+        self.assertTrue(self.app._is_transient_session("ses_tmp0000001"))
+        self.assertTrue(self.app.is_ignored_session("ses_tmp0000001"))
+        self.app.on_free_limit("ses_tmp0000001", 3600000, source="db", live=True, model="opencode/demo#max", created_ms=int(time.time() * 1000))
+        self.assertNotIn("ses_tmp0000001", self.app.state.data["sessions"])
+        self.app.forget_transient_session("ses_tmp0000001")
+        self.assertFalse(self.app._is_transient_session("ses_tmp0000001"))
+        self.assertFalse(self.app.is_ignored_session("ses_tmp0000001"))
+
+        with self.app.state_lock:
+            self.app.state.data["transient_sessions"]["ses_tmp0000002"] = time.time() - 7200
+            self.app.state.data["transient_sessions"]["ses_tmp0000003"] = time.time() - 7200
+            self.app.state.save()
+        self.assertFalse(self.app._is_transient_session("ses_tmp0000002"))
+        self.assertNotIn("ses_tmp0000002", self.app.state.data["transient_sessions"])
+        self.app._prune_state()
+        self.assertNotIn("ses_tmp0000003", self.app.state.data["transient_sessions"])
+        self.app.forget_transient_session("ses_missing")
+        self.app.forget_transient_session("")
+        self.app.note_transient_session("")
+
+    def test_get_blocked_sessions_orders_roots_before_forks_and_respects_due(self) -> None:
+        now = time.time()
+        self._record("ses_root000008", status="blocked", next_attempt_at=now - 5, last_seen=now - 1)
+        self._record("ses_fork000008", status="blocked", is_fork=True, fork_of="ses_root000008", next_attempt_at=now - 50, last_seen=now - 2)
+        self._record("ses_root000009", status="blocked", next_attempt_at=now - 20, last_seen=now - 3)
+        self._record("ses_root000010", status="blocked", next_attempt_at=now + 500, last_seen=now - 4)
+        self._record("ses_res000011", status="resolved", next_attempt_at=now - 100)
+        ids = [r["id"] for r in self.app.get_blocked_sessions(due_only=True)]
+        self.assertEqual(ids, ["ses_root000009", "ses_root000008", "ses_fork000008"])
+        ids_all = [r["id"] for r in self.app.get_blocked_sessions()]
+        self.assertEqual(ids_all, ["ses_root000009", "ses_root000008", "ses_root000010", "ses_fork000008"])
+
+    def test_snapshot_exposes_continuation_fields_and_stats_defaults(self) -> None:
+        now = time.time()
+        self.app.state.data["sessions"] = {"ses_legacy0001": {"id": "ses_legacy0001", "status": "blocked", "last_seen": now}}
+        self.app.state.data["stats"] = {"probes": 2}
+        self.app.state.save()
+        self.app.egress.status = lambda force=False: {"active": "warp", "label": "Cloudflare WARP", "lanes": {}, "warp": {}, "tor": {}, "custom": {}}
+        self.app.opencode.info = lambda force=False: {}
+        self.app.opencode.wiring_status = lambda: {"wired_to_couchhop": True, "foreign_proxy": False, "exists": True, "backups": {"count": 0}}
+        self.app.proxy.stats = lambda: {"running": True, "port": self.app.proxy.port, "total": 0, "errors": 0}
+        snap = self.app.snapshot()
+        s = snap["sessions"][0]
+        self.assertEqual(s["handoff_attempts"], 0)
+        self.assertFalse(s["stale"])
+        self.assertEqual(s["stale_at"], 0.0)
+        self.assertEqual(s["handoff_to"], "")
+        self.assertEqual(s["handoff_title"], "")
+        self.assertEqual(s["handoff_context"], {})
+        for key in ("continuations", "handoff_attempts", "handoffs_failed", "forks"):
+            self.assertEqual(snap["stats"][key], 0)
+        self.assertEqual(snap["stats"]["probes"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

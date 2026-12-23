@@ -236,12 +236,22 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/probe":
             with app.action_lock:
                 return app.run_probe(model=str(data.get("model") or ""), reason="manual")
+        if path == "/api/continue":
+            sid = str(data.get("session_id") or "")
+            if not sid:
+                return {"ok": False, "message": "session_id is required."}
+            with app.action_lock:
+                return app.continue_session(sid, manual=True)
         if path == "/api/resume":
             sid = str(data.get("session_id") or "")
             if not sid:
                 return {"ok": False, "message": "session_id is required."}
             with app.action_lock:
-                return app.resume_session(sid, fork=bool(data.get("fork")), manual=True)
+                if bool(data.get("fork")):
+                    # Legacy v2.1 clients asked for a fork; v2.2 hands off to a
+                    # fresh top-level continuation chat instead.
+                    return app.continue_session(sid, manual=True)
+                return app.resume_session(sid, fork=False, manual=True)
         if path == "/api/sessions/dismiss":
             return app.dismiss_session(str(data.get("session_id") or ""))
         if path == "/api/sessions/clear":

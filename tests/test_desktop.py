@@ -25,8 +25,8 @@ WEB = SRC / "couchhop" / "web"
 
 
 class DesktopTests(unittest.TestCase):
-    def test_version_is_2_1_0(self) -> None:
-        self.assertEqual(__version__, "2.1.0")
+    def test_version_is_2_2_0(self) -> None:
+        self.assertEqual(__version__, "2.2.0")
 
     def test_brand_assets_exist_and_match_web_bundle(self) -> None:
         for name in (

@@ -41,6 +41,7 @@ DEFAULT_STATE: dict[str, Any] = {
     "hop_count": 0,
     "sessions": {},
     "handoffs": [],
+    "transient_sessions": {},
     "last_probe": {},
     "last_hop_at": 0.0,
     "last_error": "",
@@ -55,6 +56,9 @@ DEFAULT_STATE: dict[str, Any] = {
     "stats": {
         "resumes": 0,
         "forks": 0,
+        "continuations": 0,
+        "handoff_attempts": 0,
+        "handoffs_failed": 0,
         "probes": 0,
         "hops_ok": 0,
         "hops_failed": 0,

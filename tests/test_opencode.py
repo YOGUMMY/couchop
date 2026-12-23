@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from couchhop import opencode as opencode_mod
-from couchhop.opencode import OpenCodeClient, model_to_string, PROBE_MESSAGE
+from couchhop.opencode import OpenCodeClient, continuation_title, model_to_string, PROBE_MESSAGE
 from couchhop.util import now_ms
 from tests.support import (
     TempEnvTestCase,
@@ -370,6 +370,231 @@ class ProbeAndResumeTests(TempEnvTestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["reason"], "free-limit")
         self.assertFalse(res["forked"])
+
+
+class ContinuationTests(TempEnvTestCase):
+    PENDING = "okay lets try and implement the same thing but with LEAGUES and add separate sections for leagues"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.con = create_opencode_db(self.db_path)
+        self.addCleanup(self.con.close)
+        self.app = self.make_app()
+        self.client = self.app.opencode
+        fake_cli = self.tmp / "fake-opencode.exe"
+        fake_cli.write_bytes(b"fake")
+        self.client.cli_path = lambda: fake_cli  # type: ignore[method-assign]
+
+    def _seed_blocked_chat(self, sid: str = "ses_ctx00001", title: str = "ps99 clan tracker") -> None:
+        add_session(self.con, sid, title, str(self.tmp), model_json(), time_created=now_ms() - 100000)
+        base = now_ms() - 90000
+        add_message(self.con, sid, "user", {"text": "pre-compaction request"}, seq=10, time_created=base)
+        add_message(self.con, sid, "assistant", assistant_ok("pre-compaction answer"), seq=11, time_created=base + 1)
+        add_message(self.con, sid, "compaction", {"status": "completed", "summary": "SUMMARY: built the clan tracker; next up leagues"}, seq=20, time_created=base + 2)
+        add_message(self.con, sid, "compaction", {"status": "failed", "summary": "FAILED older attempt"}, seq=25, time_created=base + 3)
+        add_message(self.con, sid, "compaction", {"status": "failed", "summary": "FAILED newest attempt"}, seq=30, time_created=base + 4)
+        add_message(self.con, sid, "user", {"text": "continue"}, seq=31, time_created=base + 5)
+        add_message(self.con, sid, "assistant", free_limit_error(3600000), seq=32, time_created=base + 6)
+        add_message(self.con, sid, "user", {"text": self.PENDING}, seq=33, time_created=base + 7)
+        add_message(self.con, sid, "assistant", free_limit_error(3600000), seq=34, time_created=base + 8)
+        add_message(self.con, sid, "user", {"text": "continue"}, seq=35, time_created=base + 9)
+        add_message(self.con, sid, "assistant", free_limit_error(3600000), seq=36, time_created=base + 10)
+
+    def _run_with_fake_cli(self, callback):
+        captured = {"args": [], "kwargs": []}
+
+        def fake_popen(args, **kwargs):
+            captured["args"].append(list(args))
+            captured["kwargs"].append(kwargs)
+            callback(list(args), kwargs)
+            return FakeProc(0)
+
+        return captured, mock.patch.object(opencode_mod.subprocess, "Popen", side_effect=fake_popen)
+
+    def test_continuation_title_cleans_old_suffixes_and_truncates(self) -> None:
+        self.assertEqual(continuation_title("ps99 clan tracker"), "ps99 clan tracker · continued")
+        self.assertEqual(continuation_title("ps99 clan tracker (fork #2)"), "ps99 clan tracker · continued")
+        self.assertEqual(continuation_title("ps99 clan tracker · continued (fork #1)"), "ps99 clan tracker · continued")
+        self.assertEqual(continuation_title(""), "OpenCode chat · continued")
+        long_title = continuation_title("x" * 200)
+        self.assertLessEqual(len(long_title), 90)
+        self.assertTrue(long_title.endswith(" · continued"))
+
+    def test_build_continuation_context_uses_latest_completed_compaction_and_pending_request(self) -> None:
+        self._seed_blocked_chat()
+        ctx = self.client.build_continuation_context("ses_ctx00001")
+        self.assertIsNotNone(ctx)
+        self.assertEqual(ctx["title"], "ps99 clan tracker")
+        self.assertEqual(ctx["directory"], str(self.tmp))
+        self.assertTrue(ctx["used_compaction"])
+        self.assertEqual(ctx["compaction_seq"], 20)
+        self.assertEqual(ctx["summary"], "SUMMARY: built the clan tracker; next up leagues")
+        self.assertEqual(ctx["summary_chars"], len("SUMMARY: built the clan tracker; next up leagues"))
+        self.assertFalse(ctx["summary_truncated"])
+        self.assertEqual(ctx["latest_request"], self.PENDING)
+        self.assertEqual(ctx["latest_request_chars"], len(self.PENDING))
+        self.assertIn("LEAGUES", ctx["latest_request_excerpt"])
+        self.assertEqual(ctx["message_count"], 1)
+        self.assertEqual(ctx["messages"], [{"role": "user", "text": self.PENDING}])
+        self.assertEqual(ctx["prompt_chars"], len(ctx["prompt"]))
+        prompt = ctx["prompt"]
+        self.assertIn("SUMMARY: built the clan tracker", prompt)
+        self.assertIn(self.PENDING, prompt)
+        self.assertIn("ps99 clan tracker", prompt)
+        self.assertIn("Do not use tools", prompt)
+        self.assertNotIn("pre-compaction request", prompt)
+        self.assertNotIn("FAILED newest attempt", prompt)
+
+    def test_build_continuation_context_falls_back_without_compaction(self) -> None:
+        add_session(self.con, "ses_ctx00002", "Fresh chat", str(self.tmp), model_json(), time_created=now_ms() - 5000)
+        add_message(self.con, "ses_ctx00002", "user", {"text": "please build the clan tracker"}, seq=1)
+        add_message(self.con, "ses_ctx00002", "assistant", assistant_ok("Built the clan tracker."), seq=2)
+        add_message(self.con, "ses_ctx00002", "user", {"text": "continue"}, seq=3)
+        add_message(self.con, "ses_ctx00002", "assistant", free_limit_error(1000), seq=4)
+
+        ctx = self.client.build_continuation_context("ses_ctx00002")
+        self.assertIsNotNone(ctx)
+        self.assertFalse(ctx["used_compaction"])
+        self.assertEqual(ctx["compaction_seq"], 0)
+        self.assertEqual(ctx["summary"], "")
+        self.assertEqual(ctx["latest_request"], "please build the clan tracker")
+        self.assertEqual(ctx["message_count"], 2)
+        self.assertEqual([m["role"] for m in ctx["messages"]], ["user", "assistant"])
+        self.assertIn("Built the clan tracker.", ctx["prompt"])
+        self.assertIn("(no compaction summary available)", ctx["prompt"])
+        self.assertIsNone(self.client.build_continuation_context("ses_missing"))
+
+    def test_handoff_creates_fresh_top_level_chat_with_compact_prompt(self) -> None:
+        self._seed_blocked_chat(title="ps99 clan tracker (fork #2)")
+        created: list[str] = []
+
+        def callback(args, kwargs):
+            sid = "ses_freshok01"
+            created.append(sid)
+            add_session(self.con, sid, "ps99 clan tracker · continued", str(self.tmp), model_json(), time_created=now_ms())
+            add_message(self.con, sid, "user", {"text": args[-1]}, time_created=now_ms())
+            add_message(self.con, sid, "assistant", assistant_ok("Context received. ps99 clan tracker. Ready."), time_created=now_ms())
+            kwargs["stdout"].write(json.dumps({"sessionID": sid}).encode("utf-8"))
+            kwargs["stdout"].flush()
+
+        cleaned: list[str] = []
+        self.client.cleanup_probe = lambda sid: cleaned.append(sid)  # type: ignore[method-assign]
+        captured, patcher = self._run_with_fake_cli(callback)
+        with patcher:
+            res = self.client.handoff_session("ses_ctx00001", "opencode/demo#max", 42828, timeout=10.0)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["reason"], "ok")
+        self.assertTrue(res["handoff"])
+        self.assertEqual(res["session_id"], "ses_freshok01")
+        self.assertEqual(res["old_session_id"], "ses_ctx00001")
+        self.assertEqual(res["title"], "ps99 clan tracker · continued")
+        self.assertEqual(res["context"]["latest_request_excerpt"], self.PENDING[:220] if len(self.PENDING) <= 220 else self.PENDING[:219] + "…")
+        self.assertTrue(res["context"]["used_compaction"])
+        self.assertGreater(res["context"]["prompt_chars"], 0)
+        self.assertEqual(cleaned, [], "a successful continuation chat must never be deleted")
+        self.assertFalse(self.app._is_transient_session("ses_freshok01"))
+        self.assertFalse(self.app.is_ignored_session("ses_freshok01"))
+
+        args = captured["args"][0]
+        self.assertEqual(args[1], "run")
+        self.assertIn("--format", args)
+        self.assertIn("--title", args)
+        self.assertEqual(args[args.index("--title") + 1], "ps99 clan tracker · continued")
+        self.assertEqual(args[args.index("--model") + 1], "opencode/demo#max")
+        self.assertNotIn("--fork", args)
+        self.assertNotIn("--session", args)
+        self.assertNotIn("--archived", args)
+        prompt = args[-1]
+        self.assertIn("SUMMARY: built the clan tracker", prompt)
+        self.assertIn(self.PENDING, prompt)
+        self.assertEqual(captured["kwargs"][0]["env"]["HTTPS_PROXY"], "http://127.0.0.1:42828")
+        self.assertEqual(captured["kwargs"][0]["cwd"], str(self.tmp))
+
+    def test_handoff_free_limit_reports_and_cleans_up_target(self) -> None:
+        self._seed_blocked_chat()
+        created_ms = now_ms()
+
+        def callback(args, kwargs):
+            sid = "ses_freshlim1"
+            add_session(self.con, sid, "ps99 clan tracker · continued", str(self.tmp), model_json(), time_created=created_ms)
+            add_message(self.con, sid, "user", {"text": args[-1]}, time_created=created_ms)
+            add_message(self.con, sid, "assistant", free_limit_error(600000), time_created=created_ms + 50)
+            kwargs["stdout"].write(json.dumps({"sessionID": sid}).encode("utf-8"))
+            kwargs["stdout"].flush()
+
+        cleaned: list[str] = []
+        self.client.cleanup_probe = lambda sid: cleaned.append(sid)  # type: ignore[method-assign]
+        _, patcher = self._run_with_fake_cli(callback)
+        with patcher:
+            res = self.client.handoff_session("ses_ctx00001", "opencode/demo#max", 42828, timeout=10.0)
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "free-limit")
+        self.assertEqual(res["session_id"], "ses_freshlim1")
+        self.assertEqual(res["title"], "ps99 clan tracker · continued")
+        self.assertAlmostEqual(res["back_at"], (created_ms + 50 + 600000) / 1000.0, delta=0.25)
+        self.assertEqual(cleaned, ["ses_freshlim1"])
+        self.assertTrue(self.app._is_transient_session("ses_freshlim1"))
+        self.assertTrue(self.app.is_ignored_session("ses_freshlim1"))
+
+    def test_handoff_model_error_cleans_up_target_and_returns_error(self) -> None:
+        self._seed_blocked_chat()
+        created_ms = now_ms()
+
+        def callback(args, kwargs):
+            sid = "ses_freshbad1"
+            add_session(self.con, sid, "ps99 clan tracker · continued", str(self.tmp), model_json(), time_created=created_ms)
+            add_message(self.con, sid, "user", {"text": args[-1]}, time_created=created_ms)
+            add_message(self.con, sid, "assistant", {"error": {"type": "provider.error", "message": "model exploded"}}, time_created=created_ms + 10)
+            kwargs["stdout"].write(json.dumps({"sessionID": sid}).encode("utf-8"))
+            kwargs["stdout"].flush()
+
+        cleaned: list[str] = []
+        self.client.cleanup_probe = lambda sid: cleaned.append(sid)  # type: ignore[method-assign]
+        _, patcher = self._run_with_fake_cli(callback)
+        with patcher:
+            res = self.client.handoff_session("ses_ctx00001", "opencode/demo#max", 42828, timeout=10.0)
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "error")
+        self.assertIn("model exploded", res["note"])
+        self.assertEqual(res["session_id"], "ses_freshbad1")
+        self.assertEqual(res["title"], "ps99 clan tracker · continued")
+        self.assertTrue(res["context"]["used_compaction"])
+        self.assertEqual(cleaned, ["ses_freshbad1"])
+        self.assertTrue(self.app._is_transient_session("ses_freshbad1"))
+
+    def test_handoff_without_readable_context_fails_before_launching_cli(self) -> None:
+        launched: list[list[str]] = []
+        with mock.patch.object(opencode_mod.subprocess, "Popen", side_effect=lambda *a, **k: launched.append(list(a))):
+            res = self.client.handoff_session("ses_missing", "opencode/demo#max", 42828, timeout=5.0)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "error")
+        self.assertIn("context", res["note"].lower())
+        self.assertEqual(launched, [])
+
+    def test_handoff_ignores_stdout_session_id_equal_to_old_session(self) -> None:
+        self._seed_blocked_chat()
+        created_ms = now_ms()
+
+        def callback(args, kwargs):
+            # stdout must never make the old chat look like the new target.
+            kwargs["stdout"].write(json.dumps({"sessionID": "ses_ctx00001"}).encode("utf-8"))
+            kwargs["stdout"].flush()
+            sid = "ses_freshdb01"
+            add_session(self.con, sid, "ps99 clan tracker · continued", str(self.tmp), model_json(), time_created=created_ms + 5)
+            add_message(self.con, sid, "user", {"text": args[-1]}, time_created=created_ms + 6)
+            add_message(self.con, sid, "assistant", assistant_ok("Context received."), time_created=created_ms + 7)
+
+        self.client.cleanup_probe = lambda sid: None  # type: ignore[method-assign]
+        _, patcher = self._run_with_fake_cli(callback)
+        with patcher:
+            res = self.client.handoff_session("ses_ctx00001", "opencode/demo#max", 42828, timeout=10.0)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["session_id"], "ses_freshdb01")
+        self.assertFalse(self.app._is_transient_session("ses_freshdb01"))
 
 
 if __name__ == "__main__":

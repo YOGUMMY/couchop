@@ -236,9 +236,61 @@ class ServerTests(TempEnvTestCase):
         self.assertEqual(status, 200)
         self.assertFalse(data["ok"])
         self.assertIn("session_id", data["message"])
+        status, _, data, _ = self._json("POST", "/api/continue", {"session_id": ""}, origin=self.origin)
+        self.assertEqual(status, 200)
+        self.assertFalse(data["ok"])
+        self.assertIn("session_id", data["message"])
         status, _, data, _ = self._json("POST", "/api/sessions/dismiss", {"session_id": "ses_missing"}, origin=self.origin)
         self.assertEqual(status, 200)
         self.assertFalse(data["ok"])
+
+    def test_continue_endpoint_calls_continue_session(self) -> None:
+        calls: list[tuple[str, bool]] = []
+
+        def continue_session(sid: str, manual: bool = False):
+            calls.append((sid, manual))
+            return {"ok": True, "handoff": True, "forked": False, "session_id": "ses_new0000001", "title": "Old · continued"}
+
+        self.app.continue_session = continue_session  # type: ignore[method-assign]
+        status, _, data, _ = self._json("POST", "/api/continue", {"session_id": "ses_old0000001"}, origin=self.origin)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["handoff"])
+        self.assertEqual(data["session_id"], "ses_new0000001")
+        self.assertEqual(calls, [("ses_old0000001", True)])
+
+    def test_resume_endpoint_maps_legacy_fork_to_continue_session(self) -> None:
+        resume_calls: list[tuple[str, bool, bool]] = []
+        continue_calls: list[tuple[str, bool]] = []
+
+        def resume_session(sid: str, fork: bool = False, manual: bool = False):
+            resume_calls.append((sid, fork, manual))
+            return {"ok": True, "forked": False, "session_id": sid, "title": "Old"}
+
+        def continue_session(sid: str, manual: bool = False):
+            continue_calls.append((sid, manual))
+            return {"ok": True, "handoff": True, "forked": False, "session_id": "ses_new0000002", "title": "Old · continued"}
+
+        self.app.resume_session = resume_session  # type: ignore[method-assign]
+        self.app.continue_session = continue_session  # type: ignore[method-assign]
+
+        status, _, data, _ = self._json("POST", "/api/resume", {"session_id": "ses_old0000002", "fork": True}, origin=self.origin)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["handoff"])
+        self.assertEqual(continue_calls, [("ses_old0000002", True)])
+        self.assertEqual(resume_calls, [])
+
+        status, _, data, _ = self._json("POST", "/api/resume", {"session_id": "ses_old0000003"}, origin=self.origin)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertFalse(data.get("handoff", False))
+        self.assertEqual(resume_calls, [("ses_old0000003", False, True)])
+        self.assertEqual(continue_calls, [("ses_old0000002", True)])
+
+        status, _, data, _ = self._json("POST", "/api/resume", {"session_id": "ses_old0000004", "fork": False}, origin=self.origin)
+        self.assertEqual(status, 200)
+        self.assertEqual(resume_calls[-1], ("ses_old0000004", False, True))
 
     def test_shutdown_endpoint_requests_shutdown(self) -> None:
         self.assertFalse(self.app._shutdown_event.is_set())
