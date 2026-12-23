@@ -1,17 +1,26 @@
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*.pyo
 .venv/
+venv/
+*.egg-info/
+build/
+dist/
 .pytest_cache/
+.coverage
+htmlcov/
 
-# build outputs and work dirs (exes are not committed)
-/build/
-/dist/
-/couchhop.exe
-/couchhop-cli.exe
-*.pdb
-/python/build/
-/python/dist/
-/python/build.log
-/cpp/dist/
-/cpp/build.log
-/cpp/*.res
+# Logs and editor/OS noise
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Local runtime/state if someone runs from the repo
+/data/
+/backups/
+/probe/
+/resume/
+/.couchhop/

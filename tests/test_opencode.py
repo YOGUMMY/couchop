@@ -1,0 +1,376 @@
+"""Tests for OpenCode integration: wiring, backups, probes, resume/fork, DB helpers."""
+from __future__ import annotations
+
+import json
+import os
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from couchhop import opencode as opencode_mod
+from couchhop.opencode import OpenCodeClient, model_to_string, PROBE_MESSAGE
+from couchhop.util import now_ms
+from tests.support import (
+    TempEnvTestCase,
+    add_message,
+    add_session,
+    assistant_ok,
+    create_opencode_db,
+    free_limit_error,
+    model_json,
+)
+
+
+class FakeProc:
+    def __init__(self, code: int = 0) -> None:
+        self.code = code
+        self.terminated = False
+
+    def poll(self) -> int:
+        return self.code
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.code
+
+    def kill(self) -> None:
+        self.terminated = True
+
+
+class ModelStringTests(unittest.TestCase):
+    def test_model_to_string_formats(self) -> None:
+        self.assertEqual(model_to_string(""), "")
+        self.assertEqual(model_to_string("opencode/foo#max"), "opencode/foo#max")
+        self.assertEqual(
+            model_to_string({"id": "deepseek-v4.1-flash-free", "providerID": "opencode", "variant": "max"}),
+            "opencode/deepseek-v4.1-flash-free#max",
+        )
+        self.assertEqual(model_to_string({"modelID": "m", "provider": "p"}), "p/m")
+        self.assertEqual(model_to_string({"id": "m"}), "m")
+        self.assertEqual(
+            model_to_string(json.dumps({"id": "deepseek-v4.1-flash-free", "providerID": "opencode", "variant": "max"})),
+            "opencode/deepseek-v4.1-flash-free#max",
+        )
+        self.assertEqual(model_to_string(None), "")
+
+
+class WiringTests(TempEnvTestCase):
+    def _client(self) -> OpenCodeClient:
+        app = self.make_app()
+        return app.opencode
+
+    def test_wire_preserves_secrets_and_restores_cleanly(self) -> None:
+        original = {
+            "password": "super-secret-password",
+            "port": 28894,
+            "custom": {"nested": True},
+            "env": {
+                "HTTPS_PROXY": "http://127.0.0.1:41987",
+                "HTTP_PROXY": "http://127.0.0.1:41987",
+                "https_proxy": "http://127.0.0.1:41987",
+                "http_proxy": "http://127.0.0.1:41987",
+                "NO_PROXY": "localhost",
+                "UNRELATED": "keep-me",
+            },
+        }
+        self.write_service(original)
+        client = self._client()
+        before = client.wiring_status()
+        self.assertTrue(before["exists"])
+        self.assertFalse(before["wired_to_couchhop"])
+        self.assertTrue(before["foreign_proxy"])
+        self.assertEqual(before["backups"]["count"], 0)
+
+        with mock.patch.object(client, "restart_service", return_value=(True, "service restarted")) as restart:
+            res = client.wire_to_couchhop(client.settings.get("proxy_port"))
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["restarted"])
+        self.assertTrue(res["backup"])
+        restart.assert_called_once()
+        cfg = self.read_service()
+        self.assertEqual(cfg["password"], "super-secret-password")
+        self.assertEqual(cfg["port"], 28894)
+        self.assertEqual(cfg["custom"], {"nested": True})
+        self.assertEqual(cfg["env"]["UNRELATED"], "keep-me")
+        proxy_url = f"http://127.0.0.1:{client.settings.get('proxy_port')}"
+        for key in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+            self.assertEqual(cfg["env"][key], proxy_url)
+        for key in ("NO_PROXY", "no_proxy"):
+            self.assertEqual(cfg["env"][key], "127.0.0.1,localhost,::1")
+
+        status = client.wiring_status()
+        self.assertTrue(status["wired_to_couchhop"])
+        self.assertFalse(status["foreign_proxy"])
+        self.assertEqual(status["proxy_url"], proxy_url)
+        self.assertEqual(status["backups"]["count"], 1)
+        self.assertNotIn("super-secret-password", json.dumps(status))
+        backup_files = sorted((self.tmp / "couchhop-home" / "backups").glob("service-*.json"))
+        self.assertEqual(len(backup_files), 1)
+        backup_text = backup_files[0].read_text(encoding="utf-8")
+        self.assertIn("super-secret-password", backup_text)
+        self.assertEqual(json.loads(backup_text), original)
+
+        time.sleep(0.02)
+        with mock.patch.object(client, "restart_service", return_value=(True, "ok")):
+            res = client.unwire_direct()
+        self.assertTrue(res["ok"])
+        cfg = self.read_service()
+        self.assertEqual(cfg["password"], "super-secret-password")
+        self.assertEqual(cfg["env"], {"UNRELATED": "keep-me"})
+        self.assertFalse(client.wiring_status()["wired_to_couchhop"])
+        self.assertFalse(client.wiring_status()["foreign_proxy"])
+        self.assertEqual(client.wiring_status()["backups"]["count"], 2)
+
+        # Restore newest backup: the wired config, backed up right before unwiring.
+        time.sleep(0.02)
+        with mock.patch.object(client, "restart_service", return_value=(True, "ok")):
+            res = client.restore_backup()
+        self.assertTrue(res["ok"])
+        cfg = self.read_service()
+        self.assertEqual(cfg["env"]["HTTPS_PROXY"], proxy_url)
+        self.assertEqual(cfg["password"], "super-secret-password")
+        self.assertTrue(client.wiring_status()["wired_to_couchhop"])
+        self.assertEqual(client.wiring_status()["backups"]["count"], 3)
+
+    def test_wire_creates_missing_service_json_and_backup_is_absent(self) -> None:
+        self.assertFalse(self.service_json.exists())
+        client = self._client()
+        self.assertFalse(client.wiring_status()["exists"])
+        with mock.patch.object(client, "restart_service", return_value=(False, "not running")):
+            res = client.wire_to_couchhop(client.settings.get("proxy_port"))
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["restarted"])
+        self.assertFalse(res["backup"])
+        self.assertIn("restart failed", res["message"].lower())
+        cfg = self.read_service()
+        self.assertIn("env", cfg)
+        self.assertTrue(client.wiring_status()["wired_to_couchhop"])
+
+    def test_foreign_proxy_credentials_are_redacted(self) -> None:
+        self.write_service(
+            {
+                "password": "service-secret",
+                "env": {"HTTPS_PROXY": "http://alice:hunter2@proxy.example:8080", "HTTP_PROXY": "http://alice:hunter2@proxy.example:8080"},
+            }
+        )
+        client = self._client()
+        status = client.wiring_status()
+        self.assertTrue(status["foreign_proxy"])
+        self.assertFalse(status["wired_to_couchhop"])
+        blob = json.dumps(status)
+        self.assertNotIn("hunter2", blob)
+        self.assertNotIn("alice", blob)
+        self.assertIn("***@proxy.example", status["proxy_url"])
+
+    def test_corrupt_service_json_is_reported_without_overwriting(self) -> None:
+        self.service_json.parent.mkdir(parents=True, exist_ok=True)
+        self.service_json.write_text("{ not valid json", encoding="utf-8")
+        client = self._client()
+        status = client.wiring_status()
+        self.assertTrue(status["error"])
+        self.assertFalse(status["wired_to_couchhop"])
+        res = client.wire_to_couchhop(42828)
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.service_json.read_text(encoding="utf-8"), "{ not valid json")
+
+    def test_restore_backup_without_backups_fails(self) -> None:
+        client = self._client()
+        res = client.restore_backup()
+        self.assertFalse(res["ok"])
+        self.assertIn("No service.json backup", res["message"])
+
+    def test_backup_rotation_keeps_twelve_newest(self) -> None:
+        self.write_service({"password": "secret", "env": {}})
+        client = self._client()
+        for i in range(14):
+            made = client._backup_service_json()
+            self.assertIsNotNone(made)
+            time.sleep(0.005)
+        files = sorted((self.tmp / "couchhop-home" / "backups").glob("service-*.json"))
+        self.assertEqual(len(files), 12)
+        self.assertEqual(client.wiring_status()["backups"]["count"], 12)
+
+    def test_proxy_env_sets_and_clears_keys(self) -> None:
+        client = self._client()
+        with mock.patch.dict(os.environ, {"ALL_PROXY": "socks5://bad:1", "all_proxy": "socks5://bad:1"}, clear=False):
+            env = client.proxy_env(42828)
+        for key in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"):
+            self.assertEqual(env[key], "http://127.0.0.1:42828")
+        self.assertEqual(env["NO_PROXY"], "127.0.0.1,localhost,::1")
+        self.assertEqual(env["no_proxy"], "127.0.0.1,localhost,::1")
+        self.assertNotIn("ALL_PROXY", env)
+        self.assertNotIn("all_proxy", env)
+
+
+class DatabaseAndLogTests(TempEnvTestCase):
+    def test_session_info_model_and_fork_lookup(self) -> None:
+        con = create_opencode_db(self.db_path)
+        self.addCleanup(con.close)
+        add_session(con, "ses_parent1", "Parent chat", "C:/work", model_json("opencode", "model-a", "max"), time_created=1000)
+        add_session(con, "ses_empty1", "No model column", "C:/work", "", time_created=2000)
+        add_session(con, "ses_fork1", "Forked", "C:/work", model_json(), time_created=3000, fork_session_id="ses_parent1")
+        add_session(con, "ses_arch1", "Archived", "C:/work", model_json(), time_created=4000, time_archived=5000)
+        add_message(con, "ses_empty1", "assistant", {"model": {"id": "deepseek-v4.1-flash-free", "providerID": "opencode", "variant": "max"}}, time_created=2500)
+
+        client = self.make_app().opencode
+        info = client.session_info("ses_parent1")
+        self.assertEqual(info["title"], "Parent chat")
+        self.assertEqual(info["model"], "opencode/model-a#max")
+        self.assertEqual(client.session_info("ses_missing"), None)
+        self.assertEqual(client.model_for_session("ses_parent1"), "opencode/model-a#max")
+        self.assertEqual(client.model_for_session("ses_empty1"), "opencode/deepseek-v4.1-flash-free#max")
+        self.assertEqual(client._fork_session_id("ses_parent1", 0), "ses_fork1")
+        self.assertEqual(client._fork_session_id("ses_none", 0), "")
+        self.assertTrue(client.session_info("ses_arch1")["time_archived"])
+
+    def test_detect_model_from_cli_log_args(self) -> None:
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        line = (
+            'INFO cli starting args="[\\"--model\\",\\"opencode/deepseek-v4.1-flash-free#max\\",\\"hello\\"]" '
+            "sessionID=ses_abc123\n"
+        )
+        self.log_path.write_text(line, encoding="utf-8")
+        client = self.make_app().opencode
+        self.assertEqual(client.detect_model_from_log(), "opencode/deepseek-v4.1-flash-free#max")
+        # Cached result stays stable within the cache window.
+        self.log_path.write_text("", encoding="utf-8")
+        self.assertEqual(client.detect_model_from_log(), "opencode/deepseek-v4.1-flash-free#max")
+
+    def test_detect_model_from_log_missing_or_garbage(self) -> None:
+        self.log_path.write_text("INFO no model here\nINFO --model\\\":\\\"broken\n", encoding="utf-8")
+        client = self.make_app().opencode
+        self.assertEqual(client.detect_model_from_log(), "")
+
+
+class ProbeAndResumeTests(TempEnvTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.con = create_opencode_db(self.db_path)
+        self.addCleanup(self.con.close)
+        self.app = self.make_app()
+        self.client = self.app.opencode
+        fake_cli = self.tmp / "fake-opencode.exe"
+        fake_cli.write_bytes(b"fake")
+        self.fake_cli = fake_cli
+        self.client.cli_path = lambda: fake_cli  # type: ignore[method-assign]
+
+    def _run_with_fake_cli(self, callback):
+        """Patch subprocess.Popen; callback(args, kwargs) runs on launch."""
+        captured = {"args": [], "kwargs": []}
+
+        def fake_popen(args, **kwargs):
+            captured["args"].append(list(args))
+            captured["kwargs"].append(kwargs)
+            callback(list(args), kwargs)
+            return FakeProc(0)
+
+        return captured, mock.patch.object(opencode_mod.subprocess, "Popen", side_effect=fake_popen)
+
+    def test_probe_works_uses_fresh_archived_chat_and_cleans_up(self) -> None:
+        created: list[str] = []
+        counter = {"n": 0}
+
+        def callback(args, kwargs):
+            counter["n"] += 1
+            sid = f"ses_probe{counter['n']:04d}"
+            created.append(sid)
+            add_session(self.con, sid, "CouchHop probe", str(self.tmp), model_json(), time_created=now_ms(), time_archived=now_ms())
+            add_message(self.con, sid, "assistant", assistant_ok("OK"), time_created=now_ms())
+            kwargs["stdout"].write(json.dumps({"sessionID": sid}).encode("utf-8"))
+            kwargs["stdout"].flush()
+
+        cleaned: list[str] = []
+        self.client.cleanup_probe = lambda sid: cleaned.append(sid)  # type: ignore[method-assign]
+        captured, patcher = self._run_with_fake_cli(callback)
+        with patcher:
+            first = self.client.probe_quota("opencode/demo#max", 42828, timeout=10.0)
+            second = self.client.probe_quota("opencode/demo#max", 42828, timeout=10.0)
+        self.assertEqual(first["verdict"], "works")
+        self.assertEqual(second["verdict"], "works")
+        self.assertEqual(len(set(created)), 2, "probe must create a new chat per call, never reuse one")
+        self.assertEqual(cleaned, ["ses_probe0001", "ses_probe0002"])
+        self.assertTrue(self.app._is_probe_id("ses_probe0001"))
+        first_args = captured["args"][0]
+        self.assertIn("run", first_args)
+        self.assertIn("--archived", first_args)
+        self.assertIn("--title", first_args)
+        self.assertEqual(first_args[first_args.index("--title") + 1], "CouchHop probe")
+        self.assertEqual(first_args[first_args.index("--model") + 1], "opencode/demo#max")
+        self.assertEqual(first_args[-1], PROBE_MESSAGE)
+        self.assertEqual(captured["kwargs"][0]["env"]["HTTPS_PROXY"], "http://127.0.0.1:42828")
+
+    def test_probe_spent_uses_retry_after_ms(self) -> None:
+        created_ms = now_ms()
+
+        def callback(args, kwargs):
+            sid = "ses_probespent1"
+            add_session(self.con, sid, "CouchHop probe", str(self.tmp), model_json(), time_created=created_ms, time_archived=created_ms)
+            add_message(self.con, sid, "assistant", free_limit_error(120000), time_created=created_ms + 50)
+            kwargs["stdout"].write(json.dumps({"sessionID": sid}).encode("utf-8"))
+            kwargs["stdout"].flush()
+
+        self.client.cleanup_probe = lambda sid: None  # type: ignore[method-assign]
+        _, patcher = self._run_with_fake_cli(callback)
+        with patcher:
+            res = self.client.probe_quota("opencode/demo#max", 42828, timeout=10.0)
+        self.assertEqual(res["verdict"], "spent")
+        self.assertEqual(res["retry_after_ms"], 120000)
+        self.assertAlmostEqual(res["back_at"], (created_ms + 50 + 120000) / 1000.0, delta=0.25)
+
+    def test_resume_delivers_continue_and_verifies_user_row(self) -> None:
+        add_session(self.con, "ses_old00001", "Old chat", str(self.tmp), model_json(), time_created=now_ms() - 10000)
+
+        def callback(args, kwargs):
+            add_message(self.con, "ses_old00001", "user", {"text": "continue"}, time_created=now_ms())
+            add_message(self.con, "ses_old00001", "assistant", assistant_ok("continued"), time_created=now_ms())
+
+        captured, patcher = self._run_with_fake_cli(callback)
+        with patcher:
+            res = self.client.resume_session("ses_old00001", "opencode/demo#max", 42828, fork=False, timeout=15.0)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["forked"])
+        self.assertEqual(res["session_id"], "ses_old00001")
+        args = captured["args"][0]
+        self.assertIn("--session", args)
+        self.assertEqual(args[args.index("--session") + 1], "ses_old00001")
+        self.assertNotIn("--fork", args)
+        self.assertEqual(args[-1], "continue")
+
+    def test_fork_resume_detects_new_session(self) -> None:
+        add_session(self.con, "ses_old00002", "Old chat", str(self.tmp), model_json(), time_created=now_ms() - 10000)
+
+        def callback(args, kwargs):
+            self.assertIn("--fork", args)
+            add_session(self.con, "ses_newfork2", "Old chat", str(self.tmp), model_json(), time_created=now_ms(), fork_session_id="ses_old00002")
+            add_message(self.con, "ses_newfork2", "user", {"text": "continue"}, time_created=now_ms())
+            add_message(self.con, "ses_newfork2", "assistant", assistant_ok("continued"), time_created=now_ms())
+            kwargs["stdout"].write(json.dumps({"sessionID": "ses_newfork2"}).encode("utf-8"))
+            kwargs["stdout"].flush()
+
+        _, patcher = self._run_with_fake_cli(callback)
+        with patcher:
+            res = self.client.resume_session("ses_old00002", "opencode/demo#max", 42828, fork=True, timeout=15.0)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["forked"])
+        self.assertEqual(res["session_id"], "ses_newfork2")
+
+    def test_resume_free_limit_is_reported(self) -> None:
+        add_session(self.con, "ses_old00003", "Blocked chat", str(self.tmp), model_json(), time_created=now_ms() - 10000)
+
+        def callback(args, kwargs):
+            add_message(self.con, "ses_old00003", "user", {"text": "continue"}, time_created=now_ms())
+            add_message(self.con, "ses_old00003", "assistant", free_limit_error(600000), time_created=now_ms())
+
+        _, patcher = self._run_with_fake_cli(callback)
+        with patcher:
+            res = self.client.resume_session("ses_old00003", "opencode/demo#max", 42828, fork=False, timeout=15.0)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "free-limit")
+        self.assertFalse(res["forked"])
+
+
+if __name__ == "__main__":
+    unittest.main()

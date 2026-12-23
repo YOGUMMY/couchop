@@ -1,0 +1,1050 @@
+"""CouchHop application core: orchestrates proxy, watcher, guard, and OpenCode wiring."""
+from __future__ import annotations
+
+import copy
+import os
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+from . import __version__
+from .egress import EgressManager, LANE_LABELS
+from .events import EventBus
+from .guard import Guard
+from .opencode import OpenCodeClient
+from .paths import Paths
+from .proxy import LocalProxy
+from .settings import LANES, SettingsStore, StateStore
+from .util import (
+    DETACHED_PROCESS,
+    format_clock,
+    next_utc_midnight,
+    now_ms,
+    parse_proxy_url,
+    proxy_url_for_port,
+)
+from .watcher import OpenCodeWatcher
+
+
+class CouchHopApp:
+    def __init__(
+        self,
+        paths: Paths | None = None,
+        *,
+        ui_port: int | None = None,
+        proxy_port: int | None = None,
+    ) -> None:
+        self.paths = paths or Paths()
+        self.paths.ensure_data_dir()
+        self.events = EventBus(self.paths.log_file())
+        self.settings = SettingsStore(self.paths.settings_file())
+        if ui_port is not None or proxy_port is not None:
+            patch: dict[str, Any] = {}
+            if ui_port is not None:
+                patch["ui_port"] = int(ui_port)
+            if proxy_port is not None:
+                patch["proxy_port"] = int(proxy_port)
+            self.settings.update(patch)
+        self.state = StateStore(self.paths.state_file())
+        self.state_lock = threading.RLock()
+        self.action_lock = threading.Lock()
+        self.egress = EgressManager(self)
+        self.opencode = OpenCodeClient(self)
+        self.proxy = LocalProxy("127.0.0.1", int(self.settings.get("proxy_port", 42828)), self._upstream_provider, self.events)
+        self.watcher = OpenCodeWatcher(self)
+        self.guard = Guard(self)
+        self.started_at = time.time()
+        self._shutdown_event = threading.Event()
+        self._stop_done = False
+        self._probe_ids: dict[str, float] = {}
+        self._probe_lock = threading.Lock()
+        self._emit_cache: dict[str, float] = {}
+        self._last_leak_ip = ""
+        self._prune_state()
+
+    # ------------------------------------------------------------------ helpers
+    def _emit_throttled(self, level: str, kind: str, msg: str, seconds: float = 30.0) -> None:
+        now = time.time()
+        last = self._emit_cache.get(msg, 0.0)
+        if now - last >= seconds:
+            self._emit_cache[msg] = now
+            self.events.emit(level, kind, msg)
+
+    def _upstream_provider(self) -> dict[str, Any]:
+        return self.egress.upstream_for_lane(str(self.settings.get("lane", "warp")))
+
+    def wake_guard(self) -> None:
+        self.guard.wake()
+
+    def _prune_state(self) -> None:
+        now = time.time()
+        with self.state_lock:
+            st = self.state.data
+            burned = st.get("burned") or {}
+            for ip in list(burned.keys()):
+                try:
+                    if float(burned[ip].get("until") or 0) <= now:
+                        burned.pop(ip, None)
+                except Exception:
+                    burned.pop(ip, None)
+            sessions = st.get("sessions") or {}
+            for sid in list(sessions.keys()):
+                rec = sessions[sid]
+                if rec.get("status") in ("resolved", "handed_off") and now - float(rec.get("resolved_at") or 0) > 24 * 3600:
+                    sessions.pop(sid, None)
+            st["hops"] = list(st.get("hops") or [])[-50:]
+            st["handoffs"] = list(st.get("handoffs") or [])[-50:]
+            self.state.save()
+
+    # ------------------------------------------------------------------ lifecycle
+    def start(self) -> None:
+        self.events.emit("info", "app", f"CouchHop {__version__} starting…")
+        try:
+            self.proxy.start()
+        except OSError as exc:
+            self.events.emit("error", "proxy", f"Local proxy could not start on 127.0.0.1:{self.proxy.port}: {exc}")
+        self.watcher.start()
+        self.guard.start()
+        if self.state.data.get("protection"):
+            self.events.emit("info", "app", "Protection was on; resuming the guard.")
+            wiring = self.opencode.wiring_status()
+            if not wiring.get("wired_to_couchhop"):
+                self.events.emit("warn", "app", "OpenCode is not wired to CouchHop yet. Press Fix everything.")
+            self.guard.wake()
+        threading.Thread(target=self._startup_refresh, name="couchhop-startup", daemon=True).start()
+
+    def _startup_refresh(self) -> None:
+        if not self.proxy.running:
+            return
+        if self.action_lock.acquire(timeout=5.0):
+            try:
+                self.refresh_ip(force=True)
+            except Exception as exc:
+                self._emit_throttled("warn", "app", f"Startup IP check failed: {exc}")
+            finally:
+                self.action_lock.release()
+
+    def stop(self) -> None:
+        if self._stop_done:
+            return
+        self._stop_done = True
+        self.guard.stop()
+        self.watcher.stop()
+        try:
+            if self.settings.get("restore_direct_on_exit", True):
+                wiring = self.opencode.wiring_status()
+                if wiring.get("wired_to_couchhop"):
+                    if self.action_lock.acquire(timeout=6.0):
+                        try:
+                            res = self.opencode.unwire_direct()
+                            if res.get("ok"):
+                                self.events.emit("ok", "opencode", "Restored OpenCode to its normal connection on exit.")
+                            else:
+                                self.events.emit("warn", "opencode", res.get("message") or "Could not restore OpenCode on exit.")
+                        finally:
+                            self.action_lock.release()
+        except Exception as exc:
+            self.events.emit("warn", "opencode", f"Could not restore OpenCode on exit: {exc}")
+        self.proxy.stop()
+        with self.state_lock:
+            self.state.save()
+        self.events.emit("info", "app", "CouchHop stopped.")
+        self._shutdown_event.set()
+
+    def request_shutdown(self) -> None:
+        self._shutdown_event.set()
+
+    def wait_for_shutdown(self, timeout: float | None = None) -> bool:
+        return self._shutdown_event.wait(timeout)
+
+    # ------------------------------------------------------------------ probe IDs / ignored sessions
+    def note_probe_session(self, sid: str) -> None:
+        if not sid:
+            return
+        now = time.time()
+        with self._probe_lock:
+            self._probe_ids[sid] = now
+            for key in [k for k, v in self._probe_ids.items() if now - v > 3600]:
+                self._probe_ids.pop(key, None)
+
+    def _is_probe_id(self, sid: str) -> bool:
+        with self._probe_lock:
+            return sid in self._probe_ids
+
+    def is_ignored_session(self, sid: str, info: dict[str, Any] | None = None) -> bool:
+        if not sid:
+            return True
+        if self._is_probe_id(sid):
+            return True
+        if info is None:
+            info = self.opencode.session_info(sid)
+        if not info:
+            return True
+        if info.get("time_archived"):
+            return True
+        title = str(info.get("title") or "").strip().lower()
+        directory = str(info.get("directory") or "").replace("\\", "/").lower()
+        if "couchhop probe" in title:
+            return True
+        if "openhop" in title and "ip test" in title:
+            return True
+        if title in ("ip test", "ip probe"):
+            return True
+        if "couchhop" in directory and "probe" in directory:
+            return True
+        if "openhop" in directory and "ip-test" in directory:
+            return True
+        return False
+
+    # ------------------------------------------------------------------ burn list
+    def burned_entry(self, ip: str) -> dict[str, Any] | None:
+        if not ip:
+            return None
+        now = time.time()
+        with self.state_lock:
+            entry = (self.state.data.get("burned") or {}).get(ip)
+            if not entry:
+                return None
+            try:
+                until = float(entry.get("until") or 0)
+            except (TypeError, ValueError):
+                until = 0.0
+            if until <= now:
+                return None
+            out = copy.deepcopy(entry)
+            out["until"] = until
+            return out
+
+    def is_burned(self, ip: str) -> bool:
+        return self.burned_entry(ip) is not None
+
+    def burn_ip(self, ip: str, until: float, reason: str, session: str = "") -> None:
+        if not ip:
+            return
+        now = time.time()
+        until = float(until or 0.0)
+        if until <= now:
+            until = next_utc_midnight(now)
+        with self.state_lock:
+            burned = self.state.data.setdefault("burned", {})
+            existing = burned.get(ip)
+            if existing and float(existing.get("until") or 0) >= until:
+                return
+            burned[ip] = {"at": now, "until": until, "reason": reason, "session": session}
+            self.state.save()
+
+    # ------------------------------------------------------------------ IP refresh
+    def refresh_ip(self, force: bool = False) -> dict[str, Any]:
+        settings = self.settings.all()
+        lane = settings["lane"]
+        with self.state_lock:
+            st = self.state.data
+            current_ip = str(st.get("current_ip") or "")
+            current_at = float(st.get("current_ip_at") or 0.0)
+            current_lane = str(st.get("current_lane") or "")
+            current_info = dict(st.get("current_ip_info") or {})
+        if (
+            not force
+            and current_ip
+            and current_at
+            and current_lane == lane
+            and time.time() - current_at < float(settings.get("ip_refresh_seconds", 90))
+        ):
+            return {"ok": True, "ip": current_ip, **current_info, "cached": True}
+
+        if not self.proxy.running:
+            return {"ok": False, "ip": "", "error": "Local proxy is not running"}
+        proxy_url = proxy_url_for_port(self.proxy.port)
+        info = self.egress.check_ip(proxy_url, timeout=12.0)
+        now = time.time()
+        if info.get("ok"):
+            new_ip = str(info.get("ip") or "")
+            with self.state_lock:
+                st = self.state.data
+                old_ip = str(st.get("current_ip") or "")
+                st["current_ip"] = new_ip
+                st["current_ip_at"] = now
+                st["current_lane"] = lane
+                st["current_ip_info"] = {
+                    "warp": info.get("warp", ""),
+                    "loc": info.get("loc", ""),
+                    "colo": info.get("colo", ""),
+                    "source": info.get("source", ""),
+                }
+                self.state.save()
+            if old_ip != new_ip:
+                extra = []
+                if info.get("warp"):
+                    extra.append(f"WARP {info['warp']}")
+                if info.get("colo"):
+                    extra.append(str(info["colo"]))
+                if info.get("loc"):
+                    extra.append(str(info["loc"]))
+                suffix = f" ({' · '.join(extra)})" if extra else ""
+                self.events.emit("ok", "egress", f"Egress IP: {new_ip}{suffix}")
+            if lane == "warp" and info.get("warp") != "on":
+                if self._last_leak_ip != new_ip:
+                    self._last_leak_ip = new_ip
+                    self.events.emit(
+                        "warn",
+                        "egress",
+                        "WARP says connected, but traffic is leaving outside WARP (warp=off). Press Fix everything or Repair WARP.",
+                    )
+            return {"ok": True, **info, "cached": False}
+        with self.state_lock:
+            self.state.data["last_error"] = str(info.get("error") or "IP check failed")
+            self.state.save()
+        self._emit_throttled("warn", "egress", f"Could not check egress IP: {info.get('error') or 'unknown error'}", 20.0)
+        return {"ok": False, **info}
+
+    # ------------------------------------------------------------------ hop
+    def hop_now(self, reason: str = "manual", manual: bool = True) -> dict[str, Any]:
+        if not self.proxy.running:
+            return {"ok": False, "message": "Local proxy is not running."}
+        settings = self.settings.all()
+        lane = settings["lane"]
+        if lane not in ("warp", "tor"):
+            msg = "This egress lane has no rotation hook. Switch to WARP or Tor to hop."
+            return {"ok": False, "message": msg}
+        with self.state_lock:
+            old_ip = str(self.state.data.get("current_ip") or "")
+        attempts = 2 if manual else 1
+        last_hop: dict[str, Any] | None = None
+        for attempt in range(attempts):
+            self.events.emit("info", "egress", f"Hopping egress via {LANE_LABELS.get(lane, lane)}" + (" (retry)…" if attempt else "…"))
+            ok, detail = self.egress.rotate(lane)
+            if not ok:
+                with self.state_lock:
+                    self.state.data.setdefault("stats", {})["hops_failed"] = int(self.state.data["stats"].get("hops_failed") or 0) + 1
+                    self.state.data["last_error"] = detail
+                    self.state.save()
+                self.events.emit("error", "egress", f"Hop failed: {detail}")
+                return {"ok": False, "message": detail}
+            info = self.refresh_ip(force=True)
+            if not info.get("ok"):
+                detail2 = f"Egress rotated, but the new IP could not be verified: {info.get('error') or 'unknown error'}"
+                with self.state_lock:
+                    self.state.data.setdefault("stats", {})["hops_failed"] = int(self.state.data["stats"].get("hops_failed") or 0) + 1
+                    self.state.data["last_error"] = detail2
+                    self.state.save()
+                self.events.emit("warn", "egress", detail2)
+                return {"ok": False, "message": detail2}
+            new_ip = str(info.get("ip") or "")
+            same = bool(old_ip and new_ip == old_ip)
+            burned = self.is_burned(new_ip)
+            good = not same and not burned
+            now = time.time()
+            hop = {
+                "at": now,
+                "lane": lane,
+                "from_ip": old_ip,
+                "to_ip": new_ip,
+                "ok": good,
+                "same_ip": same,
+                "burned": burned,
+                "note": detail,
+                "manual": manual,
+                "reason": reason,
+            }
+            with self.state_lock:
+                st = self.state.data
+                hops = list(st.get("hops") or [])
+                hops.append(hop)
+                st["hops"] = hops[-50:]
+                st["hop_count"] = int(st.get("hop_count") or 0) + 1
+                st["last_hop_at"] = now
+                stats = st.setdefault("stats", {})
+                stats["hops_ok" if good else "hops_failed"] = int(stats.get("hops_ok" if good else "hops_failed") or 0) + 1
+                guard = st.setdefault("guard", {})
+                if good:
+                    # Keep consecutive_burned intact: the fresh IP still has to
+                    # pass a quota probe or resume before the streak is cleared.
+                    guard["backoff_until"] = 0.0
+                    st["last_probe"] = {}
+                else:
+                    guard["consecutive_burned"] = int(guard.get("consecutive_burned") or 0) + 1
+                self.state.save()
+            last_hop = hop
+            if good:
+                extra = []
+                if info.get("warp"):
+                    extra.append(f"WARP {info['warp']}")
+                if info.get("colo"):
+                    extra.append(str(info["colo"]))
+                if info.get("loc"):
+                    extra.append(str(info["loc"]))
+                suffix = f" ({' · '.join(extra)})" if extra else ""
+                self.events.emit("ok", "egress", f"Egress hopped: {old_ip or '—'} → {new_ip}{suffix}")
+                self.wake_guard()
+                return {"ok": True, "message": f"New egress IP: {new_ip}", "from_ip": old_ip, "to_ip": new_ip, "hop": hop}
+            if same:
+                self.events.emit("warn", "egress", f"Hop returned the same IP ({new_ip}).")
+            else:
+                self.events.emit("warn", "egress", f"New egress IP {new_ip} is already on the rate-limit burn list.")
+            if attempt + 1 < attempts:
+                time.sleep(1.0)
+        msg = "Hop produced a spent or unchanged IP. Try again, or switch lanes."
+        return {"ok": False, "message": msg, "from_ip": old_ip, "to_ip": (last_hop or {}).get("to_ip", ""), "hop": last_hop}
+
+    # ------------------------------------------------------------------ quota probe
+    def run_probe(self, model: str = "", reason: str = "manual") -> dict[str, Any]:
+        if not self.proxy.running:
+            return {"ok": False, "verdict": "unknown", "note": "Local proxy is not running."}
+        settings = self.settings.all()
+        if not self.state.data.get("current_ip"):
+            self.refresh_ip(force=True)
+        with self.state_lock:
+            current_ip = str(self.state.data.get("current_ip") or "")
+        if not model:
+            model = str(settings.get("probe_model") or "").strip()
+        if not model:
+            model = self.opencode.detect_model_from_log()
+        if not model:
+            blocked = self.get_blocked_sessions(due_only=False)
+            if blocked:
+                model = str(blocked[0].get("model") or "") or self.opencode.model_for_session(blocked[0]["id"])
+        if not model:
+            return {"ok": False, "verdict": "unknown", "note": "No model available for a quota probe. Set one in Settings."}
+        self.events.emit("info", "probe", f"Testing free-tier quota with a fresh probe chat ({model})…")
+        result = self.opencode.probe_quota(
+            model,
+            self.proxy.port,
+            timeout=float(settings.get("probe_timeout", 45)),
+            cleanup=bool(settings.get("probe_cleanup", True)),
+        )
+        verdict = str(result.get("verdict") or "unknown")
+        now = time.time()
+        back_at = float(result.get("back_at") or 0.0)
+        with self.state_lock:
+            st = self.state.data
+            stats = st.setdefault("stats", {})
+            stats["probes"] = int(stats.get("probes") or 0) + 1
+            if verdict == "spent":
+                if not back_at:
+                    back_at = next_utc_midnight(now)
+                if current_ip:
+                    self.burn_ip(current_ip, back_at, "fresh probe hit the free limit")
+                self.events.emit("warn", "probe", f"Fresh probe hit the free limit (back around {format_clock(back_at)}).")
+            elif verdict == "works":
+                st.setdefault("guard", {})["consecutive_burned"] = 0
+                self.events.emit("ok", "probe", "Fresh probe answered — this egress has free quota.")
+            else:
+                self.events.emit("warn", "probe", f"Quota probe inconclusive: {result.get('note') or 'no answer'}")
+            st["last_probe"] = {
+                "ip": current_ip,
+                "verdict": verdict,
+                "at": now,
+                "model": model,
+                "session_id": result.get("session_id", ""),
+                "note": result.get("note", ""),
+                "back_at": back_at,
+            }
+            self.state.save()
+        if verdict == "spent" and reason == "manual" and self.state.data.get("protection"):
+            self.wake_guard()
+        return {
+            "ok": verdict == "works",
+            "verdict": verdict,
+            "ip": current_ip,
+            "model": model,
+            "back_at": back_at,
+            "note": result.get("note", ""),
+            "elapsed": result.get("elapsed", 0),
+            "session_id": result.get("session_id", ""),
+        }
+
+    # ------------------------------------------------------------------ sessions
+    def get_blocked_sessions(self, due_only: bool = False) -> list[dict[str, Any]]:
+        now = time.time()
+        with self.state_lock:
+            sessions = self.state.data.get("sessions") or {}
+            out = []
+            for rec in sessions.values():
+                if rec.get("status") != "blocked":
+                    continue
+                if due_only and float(rec.get("next_attempt_at") or 0.0) > now:
+                    continue
+                out.append(copy.deepcopy(rec))
+        out.sort(key=lambda r: (float(r.get("next_attempt_at") or 0.0), float(r.get("last_seen") or 0.0)))
+        return out
+
+    def on_free_limit(
+        self,
+        sid: str,
+        retry_after_ms: int | None = None,
+        *,
+        source: str = "db",
+        live: bool = True,
+        model: str = "",
+        created_ms: int = 0,
+    ) -> None:
+        if not sid:
+            return
+        if self._is_probe_id(sid):
+            return
+        info = self.opencode.session_info(sid)
+        if not info:
+            return
+        if self.is_ignored_session(sid, info):
+            return
+        now = time.time()
+        try:
+            created_ms_int = int(created_ms or 0)
+        except (TypeError, ValueError):
+            created_ms_int = 0
+
+        # Errors from a session already handed off to a fork are historical
+        # noise (and old chats must never be re-queued). A DB error recorded
+        # at or before a successful resume is stale for the same reason.
+        with self.state_lock:
+            existing_rec = (self.state.data.get("sessions") or {}).get(sid)
+            if existing_rec:
+                existing_copy = copy.deepcopy(existing_rec)
+            else:
+                existing_copy = None
+        if existing_copy:
+            status = existing_copy.get("status")
+            if status == "handed_off":
+                return
+            if status == "resolved" and created_ms_int > 0:
+                resolved_at = float(existing_copy.get("resolved_at") or 0.0)
+                if resolved_at and created_ms_int <= resolved_at * 1000.0:
+                    return
+        try:
+            retry = int(retry_after_ms or 0)
+        except (TypeError, ValueError):
+            retry = 0
+        base_ms = created_ms_int if created_ms_int > 0 else now_ms()
+        back_at = (base_ms + retry) / 1000.0 if retry > 0 else next_utc_midnight(now)
+        title = str(info.get("title") or "").strip() or sid
+        model_str = model or str(info.get("model") or "") or self.opencode.model_for_session(sid)
+        new_session = False
+        duplicate = False
+        with self.state_lock:
+            st = self.state.data
+            sessions = st.setdefault("sessions", {})
+            rec = sessions.get(sid)
+            if rec is None:
+                new_session = True
+                rec = {
+                    "id": sid,
+                    "title": title,
+                    "directory": info.get("directory") or "",
+                    "model": model_str,
+                    "first_seen": now,
+                    "last_seen": now,
+                    "attempts": 0,
+                    "fork_attempts": 0,
+                    "status": "blocked",
+                    "last_failure": "free-limit",
+                    "note": "Free usage limit reached",
+                    "retry_after_ms": retry,
+                    "back_at": back_at,
+                    "next_attempt_at": now,
+                    "resolved_at": 0.0,
+                    "handoff_to": "",
+                }
+                sessions[sid] = rec
+            else:
+                prev_retry = int(rec.get("retry_after_ms") or 0)
+                recent_duplicate = (
+                    now - float(rec.get("last_seen") or 0.0) < 1.5
+                    and rec.get("status") == "blocked"
+                )
+                # The watcher polls the DB (with retryAfterMs) and then the log
+                # (without it) in the same cycle. Do not let a retry-less log
+                # line overwrite the precise back_at from the DB row.
+                if recent_duplicate and (retry == prev_retry or retry == 0 or prev_retry > 0):
+                    duplicate = True
+                else:
+                    rec["title"] = title
+                    rec["directory"] = info.get("directory") or rec.get("directory") or ""
+                    if model_str:
+                        rec["model"] = model_str
+                    rec["last_seen"] = now
+                    rec["retry_after_ms"] = retry
+                    rec["back_at"] = back_at
+                    rec["last_failure"] = "free-limit"
+                    rec["note"] = "Free usage limit reached"
+                    if rec.get("status") == "resolved":
+                        rec["status"] = "blocked"
+                        rec["attempts"] = 0
+                        rec["fork_attempts"] = 0
+                        rec["resolved_at"] = 0.0
+                        rec["handoff_to"] = ""
+                        rec["next_attempt_at"] = now
+                    elif rec.get("status") != "resuming":
+                        rec["status"] = "blocked"
+                        if not rec.get("next_attempt_at") or float(rec.get("next_attempt_at") or 0.0) < now:
+                            rec["next_attempt_at"] = now
+            # Never burn the current IP just because an old chat reports a
+            # free limit: a live error may be stale or session-specific. The
+            # guard decides via a fresh probe/fork, or the resume outcome burns it.
+            self.state.save()
+        if duplicate:
+            return
+        if live:
+            self.events.emit("warn", "opencode", f"Free limit hit in “{title}” (back around {format_clock(back_at)}).")
+            if self.state.data.get("protection"):
+                self.wake_guard()
+        elif new_session:
+            self.events.emit("info", "opencode", f"Found blocked session “{title}” from recent OpenCode history.")
+
+    def resume_session(self, sid: str, fork: bool = False, manual: bool = False) -> dict[str, Any]:
+        if not self.proxy.running:
+            return {"ok": False, "reason": "error", "note": "Local proxy is not running.", "session_id": sid, "forked": False}
+        settings = self.settings.all()
+        with self.state_lock:
+            rec = copy.deepcopy((self.state.data.get("sessions") or {}).get(sid) or {})
+        if not rec:
+            info = self.opencode.session_info(sid)
+            if not info:
+                return {"ok": False, "reason": "error", "note": "Session was not found in OpenCode's database.", "session_id": sid, "forked": False}
+            rec = {
+                "id": sid,
+                "title": info.get("title") or sid,
+                "directory": info.get("directory") or "",
+                "model": info.get("model") or "",
+                "first_seen": time.time(),
+                "last_seen": time.time(),
+                "attempts": 0,
+                "fork_attempts": 0,
+                "status": "blocked",
+                "last_failure": "",
+                "note": "",
+                "next_attempt_at": 0.0,
+            }
+        title = str(rec.get("title") or sid)
+        model = str(rec.get("model") or "") or self.opencode.model_for_session(sid) or str(settings.get("probe_model") or "") or self.opencode.detect_model_from_log()
+        self.events.emit("info", "resume", ("Forking and continuing" if fork else "Resuming") + f" “{title}”…")
+        result = self.opencode.resume_session(sid, model, self.proxy.port, fork=fork, timeout=float(settings.get("resume_timeout", 60)))
+        now = time.time()
+        with self.state_lock:
+            st = self.state.data
+            sessions = st.setdefault("sessions", {})
+            cur = sessions.setdefault(sid, rec)
+            cur["attempts"] = int(cur.get("attempts") or 0) + 1
+            cur["last_attempt_at"] = now
+            if model:
+                cur["model"] = model
+            stats = st.setdefault("stats", {})
+            guard = st.setdefault("guard", {})
+            if result.get("ok"):
+                guard["consecutive_burned"] = 0
+                if result.get("forked"):
+                    new_sid = str(result.get("session_id") or "")
+                    cur["status"] = "handed_off"
+                    cur["handoff_to"] = new_sid
+                    cur["resolved_at"] = now
+                    cur["last_failure"] = ""
+                    cur["note"] = "Handed off to a forked chat"
+                    cur["next_attempt_at"] = 0.0
+                    handoffs = list(st.get("handoffs") or [])
+                    handoffs.append({"old": sid, "new": new_sid, "at": now})
+                    st["handoffs"] = handoffs[-50:]
+                    stats["forks"] = int(stats.get("forks") or 0) + 1
+                else:
+                    cur["status"] = "resolved"
+                    cur["resolved_at"] = now
+                    cur["last_failure"] = ""
+                    cur["note"] = result.get("note") or "continue delivered"
+                    cur["next_attempt_at"] = 0.0
+                    stats["resumes"] = int(stats.get("resumes") or 0) + 1
+            else:
+                reason = str(result.get("reason") or "error")
+                cur["last_failure"] = reason
+                cur["note"] = str(result.get("note") or "resume failed")
+                cur["status"] = "blocked"
+                if reason == "free-limit":
+                    if fork:
+                        cur["fork_attempts"] = int(cur.get("fork_attempts") or 0) + 1
+                        cur["next_attempt_at"] = now + 60.0
+                    else:
+                        cur["next_attempt_at"] = now + 5.0
+                else:
+                    cur["next_attempt_at"] = now + 30.0
+            self.state.save()
+        if result.get("ok"):
+            if result.get("forked"):
+                self.events.emit("ok", "resume", f"Handed off “{title}” to forked chat {result.get('session_id')}.")
+            else:
+                self.events.emit("ok", "resume", f"Resumed “{title}”.")
+            self.wake_guard()
+        elif result.get("reason") == "free-limit":
+            if fork:
+                self.events.emit("warn", "resume", f"Fork of “{title}” also hit the free limit.")
+            else:
+                self.events.emit("warn", "resume", f"Resume of “{title}” hit the free limit.")
+            if self.state.data.get("protection"):
+                self.wake_guard()
+        else:
+            self.events.emit("warn", "resume", f"Resume of “{title}” failed: {result.get('note') or 'unknown error'}")
+        result["title"] = title
+        return result
+
+    def dismiss_session(self, sid: str) -> dict[str, Any]:
+        with self.state_lock:
+            rec = (self.state.data.get("sessions") or {}).pop(sid, None)
+            self.state.save()
+        if rec:
+            self.events.emit("info", "sessions", f"Dismissed “{rec.get('title') or sid}”.")
+            return {"ok": True, "message": "Session dismissed."}
+        return {"ok": False, "message": "Session was not in the blocked list."}
+
+    def clear_finished(self) -> dict[str, Any]:
+        with self.state_lock:
+            sessions = self.state.data.get("sessions") or {}
+            remove = [sid for sid, rec in sessions.items() if rec.get("status") in ("resolved", "handed_off")]
+            for sid in remove:
+                sessions.pop(sid, None)
+            self.state.save()
+        if remove:
+            self.events.emit("info", "sessions", f"Cleared {len(remove)} finished session(s).")
+        return {"ok": True, "message": f"Cleared {len(remove)} finished session(s).", "count": len(remove)}
+
+    # ------------------------------------------------------------------ protection / wiring
+    def _enable_protection_locked(self) -> tuple[bool, str]:
+        if not self.proxy.running:
+            try:
+                self.proxy.start()
+            except OSError as exc:
+                return False, f"Local proxy could not start: {exc}"
+        settings = self.settings.all()
+        lane = settings["lane"]
+        ok, detail = self.egress.ensure_lane_ready(lane)
+        if not ok:
+            return False, f"Egress lane is not ready: {detail}"
+        wiring = self.opencode.wiring_status()
+        if not wiring.get("wired_to_couchhop"):
+            res = self.opencode.wire_to_couchhop(self.proxy.port)
+            if not res.get("ok"):
+                return False, str(res.get("message") or "Could not wire OpenCode to CouchHop.")
+            if res.get("restarted"):
+                self.events.emit("ok", "opencode", str(res.get("message") or "OpenCode wired."))
+            else:
+                self.events.emit("warn", "opencode", str(res.get("message") or "OpenCode wired, but service restart failed."))
+        with self.state_lock:
+            st = self.state.data
+            st["protection"] = True
+            guard = st.setdefault("guard", {})
+            guard["backoff_until"] = 0.0
+            guard["consecutive_burned"] = 0
+            guard["state"] = "watching"
+            guard["next_action_at"] = 0.0
+            self.state.save()
+        self.events.emit("ok", "protection", "Protection is on. OpenCode is routed through CouchHop.")
+        self.wake_guard()
+        return True, "Protection is on."
+
+    def _disable_protection_locked(self, unwire: bool = True) -> dict[str, Any]:
+        with self.state_lock:
+            st = self.state.data
+            st["protection"] = False
+            guard = st.setdefault("guard", {})
+            guard["state"] = "off"
+            guard["next_action_at"] = 0.0
+            self.state.save()
+        self.events.emit("info", "protection", "Protection paused.")
+        msg = "Protection paused."
+        if unwire:
+            wiring = self.opencode.wiring_status()
+            if wiring.get("wired_to_couchhop"):
+                res = self.opencode.unwire_direct()
+                if res.get("ok"):
+                    self.events.emit("ok", "opencode", str(res.get("message") or "OpenCode restored to direct."))
+                    msg = "Protection paused. OpenCode is back on its normal connection."
+                else:
+                    self.events.emit("warn", "opencode", str(res.get("message") or "Could not restore OpenCode to direct."))
+                    msg = "Protection paused, but OpenCode could not be restored to direct."
+        return {"ok": True, "message": msg}
+
+    def set_protection(self, enabled: bool) -> dict[str, Any]:
+        with self.action_lock:
+            if enabled:
+                ok, msg = self._enable_protection_locked()
+                return {"ok": ok, "message": msg}
+            return self._disable_protection_locked(unwire=True)
+
+    def wire(self, mode: str) -> dict[str, Any]:
+        with self.action_lock:
+            if mode == "couchhop":
+                if not self.proxy.running:
+                    try:
+                        self.proxy.start()
+                    except OSError as exc:
+                        return {"ok": False, "message": f"Local proxy could not start: {exc}"}
+                res = self.opencode.wire_to_couchhop(self.proxy.port)
+                if res.get("ok"):
+                    self.events.emit("ok" if res.get("restarted") else "warn", "opencode", str(res.get("message") or "OpenCode wired."))
+                return res
+            if mode == "direct":
+                res = self.opencode.unwire_direct()
+                if res.get("ok"):
+                    with self.state_lock:
+                        self.state.data["protection"] = False
+                        self.state.data.setdefault("guard", {})["state"] = "off"
+                        self.state.save()
+                    self.events.emit("ok", "opencode", str(res.get("message") or "OpenCode restored to direct."))
+                return res
+            if mode == "restore":
+                res = self.opencode.restore_backup()
+                if res.get("ok"):
+                    with self.state_lock:
+                        self.state.data["protection"] = False
+                        self.state.data.setdefault("guard", {})["state"] = "off"
+                        self.state.save()
+                    self.events.emit("ok", "opencode", str(res.get("message") or "OpenCode service.json restored."))
+                return res
+            return {"ok": False, "message": "Unknown wiring mode."}
+
+    def set_lane(self, lane: str, custom_proxy: str | None = None) -> dict[str, Any]:
+        if lane not in LANES:
+            return {"ok": False, "message": "Unknown egress lane."}
+        with self.action_lock:
+            current = self.settings.all()
+            candidate_proxy = current.get("custom_proxy", "") if custom_proxy is None else str(custom_proxy).strip()
+            if lane == "custom":
+                try:
+                    parse_proxy_url(candidate_proxy)
+                except ValueError as exc:
+                    return {"ok": False, "message": f"Custom proxy is not valid: {exc}"}
+            if lane == "warp":
+                ok, detail = self.egress.prepare_warp()
+                if not ok:
+                    return {"ok": False, "message": f"WARP is not ready: {detail}"}
+            elif lane == "tor":
+                ok, detail = self.egress.ensure_lane_ready("tor")
+                if not ok:
+                    return {"ok": False, "message": detail}
+            patch: dict[str, Any] = {"lane": lane}
+            if custom_proxy is not None:
+                patch["custom_proxy"] = candidate_proxy
+            try:
+                self.settings.update(patch)
+            except ValueError as exc:
+                return {"ok": False, "message": str(exc)}
+            with self.state_lock:
+                self.state.data["last_probe"] = {}
+                self.state.save()
+            self.events.emit("ok", "egress", f"Egress lane set to {LANE_LABELS.get(lane, lane)}.")
+            info = self.refresh_ip(force=True)
+            self.wake_guard()
+            msg = f"Egress lane set to {LANE_LABELS.get(lane, lane)}."
+            if not info.get("ok"):
+                msg += f" IP check failed: {info.get('error') or 'unknown error'}"
+            return {"ok": True, "message": msg, "ip": info.get("ip", ""), "ip_ok": bool(info.get("ok"))}
+
+    def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(patch, dict):
+            return {"ok": False, "message": "Settings must be an object."}
+        clean = {k: v for k, v in patch.items() if k != "lane"}
+        with self.action_lock:
+            try:
+                updated = self.settings.update(clean)
+            except ValueError as exc:
+                return {"ok": False, "message": str(exc)}
+            self.events.emit("info", "settings", "Settings updated.")
+            self.wake_guard()
+            return {"ok": True, "message": "Settings saved.", "settings": updated}
+
+    # ------------------------------------------------------------------ fix everything
+    def fix_everything(self) -> dict[str, Any]:
+        with self.action_lock:
+            warnings: list[str] = []
+            if not self.proxy.running:
+                try:
+                    self.proxy.start()
+                except OSError as exc:
+                    return {"ok": False, "message": f"Local proxy could not start: {exc}", "warnings": []}
+            settings = self.settings.all()
+            lane = settings["lane"]
+            ok, detail = self.egress.ensure_lane_ready(lane)
+            if not ok:
+                msg = f"Egress lane is not ready: {detail}"
+                self.events.emit("error", "fix", msg)
+                return {"ok": False, "message": msg, "warnings": []}
+            self.events.emit("info", "fix", f"Egress lane ready: {LANE_LABELS.get(lane, lane)}.")
+            wiring = self.opencode.wiring_status()
+            wired_ok = True
+            if not wiring.get("wired_to_couchhop"):
+                res = self.opencode.wire_to_couchhop(self.proxy.port)
+                if not res.get("ok"):
+                    wired_ok = False
+                    warnings.append(str(res.get("message") or "Could not wire OpenCode."))
+                    self.events.emit("error", "fix", warnings[-1])
+                else:
+                    self.events.emit("ok" if res.get("restarted") else "warn", "fix", str(res.get("message") or "OpenCode wired."))
+                    if not res.get("restarted"):
+                        warnings.append("OpenCode service did not restart; restart OpenCode manually if needed.")
+            else:
+                self.events.emit("info", "fix", "OpenCode is already wired to CouchHop.")
+            if not wired_ok:
+                return {"ok": False, "message": "Could not wire OpenCode to CouchHop: " + "; ".join(warnings), "warnings": warnings}
+            info = self.refresh_ip(force=True)
+            if not info.get("ok"):
+                warnings.append(f"IP check failed: {info.get('error') or 'unknown error'}")
+            else:
+                current_ip = str(info.get("ip") or "")
+                if self.is_burned(current_ip) and lane in ("warp", "tor") and settings.get("auto_hop_idle", True):
+                    hop = self.hop_now(reason="fix: current egress is spent", manual=True)
+                    if not hop.get("ok"):
+                        warnings.append(str(hop.get("message") or "Hop failed."))
+            with self.state_lock:
+                st = self.state.data
+                st["protection"] = True
+                guard = st.setdefault("guard", {})
+                guard["backoff_until"] = 0.0
+                guard["consecutive_burned"] = 0
+                guard["state"] = "watching"
+                guard["next_action_at"] = 0.0
+                self.state.save()
+            self.events.emit("ok", "fix", "Protection is on.")
+            self.wake_guard()
+            blocked = self.get_blocked_sessions(due_only=False)
+            if blocked:
+                msg = f"Protection is on. Guard is working on {len(blocked)} blocked session(s)."
+            else:
+                msg = "Protection is on. OpenCode is wired and ready."
+            if warnings:
+                msg += " Notes: " + "; ".join(warnings)
+            return {"ok": True, "message": msg, "warnings": warnings, "ip": info.get("ip", ""), "blocked": len(blocked)}
+
+    def repair_warp(self) -> dict[str, Any]:
+        with self.action_lock:
+            ok, detail = self.egress.prepare_warp()
+            if ok:
+                self.events.emit("ok", "warp", f"WARP is ready: {detail}")
+                info = self.refresh_ip(force=True)
+                return {"ok": True, "message": f"WARP is ready: {detail}", "ip": info.get("ip", "")}
+            self.events.emit("error", "warp", f"WARP repair failed: {detail}")
+            return {"ok": False, "message": detail}
+
+    # ------------------------------------------------------------------ launching / folders
+    def launch(self, target: str = "desktop") -> dict[str, Any]:
+        with self.action_lock:
+            if not self.state.data.get("protection"):
+                ok, msg = self._enable_protection_locked()
+                if not ok:
+                    return {"ok": False, "message": msg}
+            if target == "cli":
+                res = self.opencode.launch_cli(self.proxy.port)
+            else:
+                res = self.opencode.launch_desktop(self.proxy.port)
+            if res.get("ok"):
+                self.events.emit("ok", "launch", str(res.get("message") or "OpenCode launched."))
+            else:
+                self.events.emit("warn", "launch", str(res.get("message") or "Could not launch OpenCode."))
+            return res
+
+    def open_folder(self, which: str = "data") -> dict[str, Any]:
+        mapping = {
+            "data": self.paths.data_dir(),
+            "backups": self.paths.backups_dir(),
+            "probe": self.paths.probe_dir(),
+            "resume": self.paths.resume_dir(),
+        }
+        path = mapping.get(which)
+        if path is None:
+            return {"ok": False, "message": "Unknown folder."}
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32" and hasattr(os, "startfile"):
+                os.startfile(str(path))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path)])
+            return {"ok": True, "message": f"Opened {path.name}."}
+        except Exception as exc:
+            return {"ok": False, "message": f"Could not open folder: {exc}"}
+
+    # ------------------------------------------------------------------ snapshot
+    def snapshot(self) -> dict[str, Any]:
+        settings = self.settings.all()
+        egress_status = self.egress.status()
+        opencode_info = self.opencode.info()
+        wiring = self.opencode.wiring_status()
+        proxy_stats = self.proxy.stats()
+        now = time.time()
+        with self.state_lock:
+            st = copy.deepcopy(self.state.data)
+        current_ip = str(st.get("current_ip") or "")
+        current_burned = self.burned_entry(current_ip) if current_ip else None
+        active_burned = []
+        for ip, entry in (st.get("burned") or {}).items():
+            try:
+                until = float(entry.get("until") or 0.0)
+            except (TypeError, ValueError):
+                until = 0.0
+            if until > now:
+                active_burned.append({"ip": ip, "until": until, "at": entry.get("at", 0), "reason": entry.get("reason", ""), "session": entry.get("session", "")})
+        active_burned.sort(key=lambda x: x["until"], reverse=True)
+        sessions = []
+        for rec in (st.get("sessions") or {}).values():
+            r = copy.deepcopy(rec)
+            r.setdefault("status", "blocked")
+            r.setdefault("attempts", 0)
+            r.setdefault("fork_attempts", 0)
+            sessions.append(r)
+        order = {"blocked": 0, "resuming": 1, "handed_off": 2, "resolved": 3}
+        sessions.sort(key=lambda r: (order.get(r.get("status"), 9), -float(r.get("last_seen") or 0.0)))
+        guard = dict(st.get("guard") or {})
+        guard["running"] = self.guard.running
+        guard["backoff_remaining"] = max(0.0, float(guard.get("backoff_until") or 0.0) - now)
+        guard["next_action_in"] = max(0.0, float(guard.get("next_action_at") or 0.0) - now)
+        blocked_count = sum(1 for r in sessions if r.get("status") in ("blocked", "resuming"))
+        resolved_count = sum(1 for r in sessions if r.get("status") == "resolved")
+        handed_off_count = sum(1 for r in sessions if r.get("status") == "handed_off")
+        stats = dict(st.get("stats") or {})
+        stats.update(
+            blocked_count=blocked_count,
+            resolved_count=resolved_count,
+            handed_off_count=handed_off_count,
+            active_sessions=len(sessions),
+        )
+        lane = settings["lane"]
+        ip_info = dict(st.get("current_ip_info") or {})
+        warp_leak = bool(lane == "warp" and current_ip and ip_info.get("warp") not in ("on", ""))
+        hops = list(reversed(st.get("hops") or []))[:30]
+        handoffs = list(reversed(st.get("handoffs") or []))[:20]
+        events = self.events.recent(120)
+        return {
+            "busy": self.action_lock.locked(),
+            "app": {
+                "name": "CouchHop",
+                "version": __version__,
+                "pid": os.getpid(),
+                "started_at": self.started_at,
+                "ui_port": int(settings.get("ui_port", 42817)),
+                "proxy_port": int(self.proxy.port),
+                "data_dir": str(self.paths.data_dir()),
+                "protection": bool(st.get("protection")),
+                "settings": settings,
+            },
+            "egress": {
+                **egress_status,
+                "ip": current_ip,
+                "ip_at": float(st.get("current_ip_at") or 0.0),
+                "ip_info": ip_info,
+                "ip_age": max(0.0, now - float(st.get("current_ip_at") or 0.0)) if current_ip else 0.0,
+                "current_burned": current_burned,
+                "burned_until": float(current_burned.get("until") or 0.0) if current_burned else 0.0,
+                "burned_count": len(active_burned),
+                "burned": active_burned[:20],
+                "warp_leak": warp_leak,
+            },
+            "proxy": proxy_stats,
+            "opencode": {**opencode_info, "wiring": wiring},
+            "guard": guard,
+            "sessions": sessions,
+            "hops": hops,
+            "handoffs": handoffs,
+            "stats": stats,
+            "events": events,
+            "last_probe": st.get("last_probe") or {},
+            "last_error": st.get("last_error") or "",
+            "hop_count": int(st.get("hop_count") or 0),
+            "last_hop_at": float(st.get("last_hop_at") or 0.0),
+        }

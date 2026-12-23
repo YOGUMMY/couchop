@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="couchhop-token" content="__COUCHHOP_TOKEN__">
+  <meta name="couchhop-version" content="__COUCHHOP_VERSION__">
+  <meta name="color-scheme" content="dark">
+  <title>CouchHop — OpenCode Control Center</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div class="busy-bar" aria-hidden="true"></div>
+  <div class="bg-grid" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 44 44" role="img">
+            <path d="M4 4h28l8 8v28H12l-8-8z" fill="#f2b318"/>
+            <path d="M12 27v-6.5a2.5 2.5 0 0 1 5 0V22h10v-1.5a2.5 2.5 0 0 1 5 0V27a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 12 27z" fill="#1a1408"/>
+            <path d="M17 24.5h10" stroke="#f2b318" stroke-width="1.6" stroke-linecap="round"/>
+            <path d="M21 12h11" stroke="#1a1408" stroke-width="2.2" stroke-linecap="round"/>
+            <path d="M28.5 8.5 32.5 12l-4 3.5" fill="none" stroke="#1a1408" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="brand-copy">
+          <div class="brand-name">COUCH<span>HOP</span></div>
+          <div class="brand-sub">OPENCODE CONTROL CENTER</div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="pill pill-dim" id="pill-protection">
+          <span class="dot"></span><span class="pill-text">LOADING</span>
+        </div>
+        <div class="pill pill-dim" id="pill-wiring">
+          <span class="dot"></span><span class="pill-text">CHECKING</span>
+        </div>
+        <button class="btn btn-primary" id="btn-fix" data-action="fix" type="button">
+          <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4 2.5-2.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Fix everything</span>
+        </button>
+        <button class="btn" id="btn-launch" data-action="launch" type="button">
+          <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M8 5.5v13l11-6.5-11-6.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+          <span>Launch OpenCode</span>
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero-grid" aria-label="Overview">
+        <article class="panel protection-panel" id="protection-panel"></article>
+        <article class="panel guard-panel" id="guard-panel"></article>
+      </section>
+
+      <section class="stats-grid" id="stats-grid" aria-label="Statistics"></section>
+
+      <section class="main-grid">
+        <article class="panel sessions-panel" id="sessions-panel"></article>
+        <article class="panel activity-panel" id="activity-panel"></article>
+        <article class="panel route-panel" id="route-panel"></article>
+        <article class="panel diagnostics-panel" id="diagnostics-panel"></article>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-left">
+        <span class="footer-brand">COUCHHOP</span>
+        <span class="footer-sep">/</span>
+        <span>v<span id="footer-version">__COUCHHOP_VERSION__</span></span>
+        <span class="footer-sep">/</span>
+        <span>Local only · 127.0.0.1</span>
+      </div>
+      <div class="footer-right">
+        <button class="link-btn" type="button" data-action="open-folder" data-which="data">Data folder</button>
+        <button class="link-btn" type="button" data-action="settings">Settings</button>
+        <button class="link-btn link-danger" type="button" data-action="quit">Quit</button>
+      </div>
+    </footer>
+  </div>
+
+  <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
+  <div id="modal-root" class="modal-root hidden" aria-hidden="true"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
