@@ -733,6 +733,65 @@ class ContinuationAppTests(TempEnvTestCase):
         self.app.forget_transient_session("")
         self.app.note_transient_session("")
 
+    def test_handed_off_sessions_survive_restart_and_are_not_redetected(self) -> None:
+        now = time.time()
+        self._add_chat("ses_oldrestart1", "Old chat")
+        self._add_chat("ses_newcontinu1", "Old chat · continued")
+        self._record(
+            "ses_oldrestart1",
+            title="Old chat",
+            status="handed_off",
+            handoff_to="ses_newcontinu1",
+            handoff_title="Old chat · continued",
+            resolved_at=now - 60,
+            first_seen=now - 1000,
+            next_attempt_at=0.0,
+        )
+        with self.app.state_lock:
+            self.app.state.data.setdefault("burned", {})["203.0.113.9"] = {
+                "at": now - 10,
+                "until": now + 3600,
+                "reason": "spent",
+                "session": "ses_oldrestart1",
+            }
+            self.app.state.save()
+        add_message(
+            self.con,
+            "ses_oldrestart1",
+            "assistant",
+            free_limit_error(3600000),
+            time_created=int(now * 1000),
+            seq=1,
+        )
+
+        # Simulate an app restart: the new instance must load handed-off
+        # sessions and burned IPs from disk instead of treating them as new.
+        app2 = self.make_app()
+        rec = app2.state.data["sessions"]["ses_oldrestart1"]
+        self.assertEqual(rec["status"], "handed_off")
+        self.assertEqual(rec["handoff_to"], "ses_newcontinu1")
+        self.assertEqual(rec["first_seen"], now - 1000)
+        self.assertIn("203.0.113.9", app2.state.data["burned"])
+
+        events: list[dict] = []
+        original_emit = app2.events.emit
+
+        def capture(level, kind, message, **kwargs):
+            events.append({"level": level, "kind": kind, "message": message})
+            return original_emit(level, kind, message, **kwargs)
+
+        app2.events.emit = capture  # type: ignore[method-assign]
+        watcher = OpenCodeWatcher(app2)
+        watcher._initialize()
+
+        rec = app2.state.data["sessions"]["ses_oldrestart1"]
+        self.assertEqual(rec["status"], "handed_off")
+        self.assertEqual(rec["handoff_to"], "ses_newcontinu1")
+        self.assertEqual(rec["first_seen"], now - 1000)
+        self.assertNotIn("ses_newcontinu1", app2.state.data["sessions"])
+        self.assertEqual(app2.get_blocked_sessions(), [])
+        self.assertFalse([e for e in events if "Found blocked session" in e["message"]])
+
     def test_get_blocked_sessions_orders_roots_before_forks_and_respects_due(self) -> None:
         now = time.time()
         self._record("ses_root000008", status="blocked", next_attempt_at=now - 5, last_seen=now - 1)

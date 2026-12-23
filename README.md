@@ -1,29 +1,52 @@
-# CouchHop v2.2.0
+# CouchHop v2.3.0
 
 ![CouchHop — OpenCode control center for Windows](assets/banner.png)
 
 **CouchHop** is a native Windows desktop app that keeps OpenCode 2.6.x sessions moving when a free-tier usage limit hits. It runs a local proxy, watches OpenCode's database and log for free-limit errors, rotates to a fresh egress IP, checks quota with a fresh archived probe chat, and recovers blocked chats by continuing them in a brand-new session seeded with compact context — all from a chamfered amber-and-graphite control center with its own app window and icon.
 
-![Version](https://img.shields.io/badge/version-2.2.0-f2b318)
-![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-151619)
-[![License](https://img.shields.io/badge/license-MIT-151619)](LICENSE)
+[![Download CouchHop.exe](https://img.shields.io/badge/download-CouchHop.exe%20v2.3.0-f2b318?style=flat-square)](https://github.com/YOGUMMY/couchop/releases/latest)
+![Version](https://img.shields.io/badge/version-2.3.0-f2b318?style=flat-square)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-151619?style=flat-square)
+[![License](https://img.shields.io/badge/license-MIT-151619?style=flat-square)](LICENSE)
 
 ![CouchHop desktop app on Windows](assets/screenshot.png)
 
 > **Coexistence first:** CouchHop starts with protection **off**, never edits `service.json` at startup, and uses different ports from old openhop. Old openhop can keep running on `127.0.0.1:41987` while CouchHop uses `127.0.0.1:42817` / `42828`. Nothing is taken over until you explicitly confirm it in the app.
 
+## A look inside
+
+The hero shot above shows the topbar cockpit rail, Protection with live proxy telemetry, Guard, and the stat cards. These three close-ups cover the rest of the app (all screenshots use demo data and documentation IP ranges).
+
+**Recovery queue and live feed.** Old chats retire cleanly while the fresh continuation inherits compact context — including the latest summary, recent messages, and the unanswered request — and superseded legacy forks stay out of the queue.
+
+![Sessions panel with a handed-off chat, fresh continuation details and context chips, next to the live Activity feed](assets/shot-recovery.png)
+
+**Traffic path and automated recovery.** OpenCode talks to one local proxy in front of four egress lanes (WARP, Tor, Custom, Direct), and the guard runs the same detect → probe → hop → continue pipeline after every free limit.
+
+![Egress route panel showing OpenCode, the CouchHop proxy, Cloudflare WARP, and Internet, beside the four-step automated recovery card](assets/shot-routing.png)
+
+**System diagnostics.** Live checks for WARP, Tor, OpenCode CLI/service/Desktop, proxy wiring, timestamped `service.json` backups, local proxy stats, and database/log discovery — all in one panel.
+
+![Diagnostics panel with green checks for WARP, Tor, OpenCode CLI, service, Desktop, wiring, backups, local proxy, database and log](assets/shot-diagnostics.png)
+
 ---
 
 ## Download and run
 
-The Windows desktop app is a single executable: **`CouchHop.exe`** (no Python install needed). It bundles the UI, local proxy, OpenCode integration, and the native window host.
+Grab **`CouchHop.exe`** from the [**v2.3.0 GitHub Release**](https://github.com/YOGUMMY/couchop/releases/tag/v2.3.0). That single file is the whole app — no Python install, no repo download, no dependencies to fetch.
 
-- **Run it:** double-click `CouchHop.exe` in the project folder (or `dist\CouchHop.exe` after a build). The **CouchHop** window opens with the chamfer couch-and-arrow icon; the local API and proxy run in the background behind it.
-- **Build it:** double-click **`build-app.cmd`** (or run it from a terminal). It checks for `pywebview` + `pyinstaller`, installs them into the active Python if missing, builds with PyInstaller, and copies the finished executable to `CouchHop.exe` in the project folder.
+1. Download `CouchHop.exe` (and optionally `CouchHop.exe.sha256` to verify it).
+2. Put it in any folder you like and double-click it.
+3. The **CouchHop** desktop window opens with the chamfer couch-and-arrow icon; the local API and proxy run in the background behind it.
+
+The executable is a self-contained PyInstaller one-file bundle: Python runtime, `pywebview`, the local UI (`app.css` / `app.js` / icons), the local proxy, OpenCode integration, and the native window host are all inside `CouchHop.exe`. It only reads OpenCode's database/log and never touches `service.json` until you confirm an action in the app.
+
 - **Already running?** Launching `CouchHop.exe` again opens another desktop window attached to the existing backend instead of starting a second proxy.
 - **No window?** Run `CouchHop.exe --headless` (or `--no-window` / `--no-browser`) to run only the local API, proxy, watcher, and guard.
+- **SmartScreen note:** the exe is not code-signed, so Windows SmartScreen may ask for confirmation on first launch (`More info` → `Run anyway`).
+- **Build it yourself:** double-click **`build-app.cmd`** (or run it from a terminal). It checks for `pywebview` + `pyinstaller`, installs them into the active Python if missing, builds with PyInstaller, and copies the finished executable to `CouchHop.exe` in the project folder.
 
-`CouchHop.exe`, `dist/`, `build/`, and `*.spec` are build outputs and are not committed to git.
+`CouchHop.exe`, `dist/`, `build/`, and `*.spec` are build outputs and are not committed to git; the release asset is built from a clean source tree and verified standalone from an empty folder.
 
 ### Run from source
 
@@ -75,7 +98,20 @@ If the requested UI port is already occupied by another CouchHop instance, the l
 
 ---
 
-## What changed in v2.2.0
+## What changed in v2.3.0
+
+| Area | v2.2.0 | v2.3.0 |
+| --- | --- | --- |
+| Topbar | Brand, two status pills, Fix everything / Launch OpenCode | Adds a **cockpit rail**: live guard state with pulsing beacon, blocked-queue count, proxy request count, and active lane — collapses below 1220px and wraps under the brand below 980px |
+| Protection panel | Egress IP + actions with unused vertical space | Adds **local proxy telemetry**: live requests / in-flight, data moved with separate ↑/↓ totals, proxy errors with last-error tooltip, and proxy uptime, plus a pulsing LIVE tag |
+| Stats | Icon cards | Adds faint **ghost icons** and a tone-colored accent foot to each card |
+| Activity | Event feed | Adds a live event-count badge with beacon |
+| Backdrop & motion | Layered radial/dot/grid backdrop | Adds a slow **animated aurora** layer, gradient sheen on primary/amber buttons, hover lift and tile icons on route nodes, brighter text hierarchy |
+| Restart safety | State reload dropped free-form maps (`sessions`, `burned`, `transient_sessions`, `last_probe`, `current_ip_info`, `handoffs`) because their defaults are `{}`, so old handed-off chats were re-detected as new after every restart | State reload keeps every stored map entry while still merging defaults into structured sections (`guard`, `stats`); regression tests reload state and confirm a restarted watcher does not re-detect or re-queue handed-off chats |
+| Publishing | Source + tag only | **Standalone `CouchHop.exe` published as a GitHub Release asset** with SHA-256 checksum, Windows version metadata (file/product version `2.3.0`), and a clean-folder standalone verification |
+| Tests | 132 | 134 (restart state-persistence and re-detection regressions added; desktop version assertion updated to `2.3.0`) |
+
+### What changed in v2.2.0
 
 | Area | v2.1.0 | v2.2.0 |
 | --- | --- | --- |
@@ -113,7 +149,7 @@ If the requested UI port is already occupied by another CouchHop instance, the l
 | Config safety | Rewrites OpenCode wiring directly | Explicit confirmation, timestamped backups, redacted status, restore action |
 | API security | Local process | Token-authenticated, same-origin POST checks, strict CSP, no external assets or telemetry |
 
-Git history and tags `v1.1`–`v1.5` are preserved. The old v1.5 `cpp/`, `python/`, and `assets/` trees were removed from `main` in v2.0.0; v2.1.0 added fresh brand assets under `assets/` (logo, icons, README banner, and screenshot), and v2.2.0 adds the fresh-continuation recovery flow and polished UI.
+Git history and tags `v1.1`–`v1.5` are preserved. The old v1.5 `cpp/`, `python/`, and `assets/` trees were removed from `main` in v2.0.0; v2.1.0 added fresh brand assets under `assets/` (logo, icons, README banner, and screenshot), v2.2.0 added the fresh-continuation recovery flow and polished UI, and v2.3.0 adds the animated cockpit/telemetry pass, the restart state-persistence fix, refreshed README visuals, and the standalone `CouchHop.exe` release.
 
 ---
 
@@ -206,9 +242,11 @@ Manual controls in the app:
 
 Warm dark amber (`#f2b318`), graphite (`#151619` / `#1d1f23`), cream (`#ecebe4`), Inter + Bahnschrift, chamfered panels, and status pills — all served locally with no CDN or external fonts, inside a **1320×900** native app window (minimum 1020×680, dark `#151619` background, resizable, no browser chrome). The header and window/taskbar icon use the chamfered couch-and-arrow badge; the footer reads **Local only · Desktop app**.
 
-The v2.2.0 visual pass keeps the same brand but adds depth and clearer hierarchy: a layered radial/dot/grid backdrop, a floating glass topbar with amber accent lines, chamfered gradient buttons and inputs, tone-coded stat cards with icons and top accent strips, status-tinted session cards with a dedicated stale state, a structured handoff details box (continuation target, context chips, unanswered request excerpt, expandable message seed), and upgraded diagnostics, modal, toast, footer, route map, and responsive layouts. The topbar un-sticks below 980px.
+The v2.2.0 visual pass kept the same brand but added depth and clearer hierarchy: a layered radial/dot/grid backdrop, a floating glass topbar with amber accent lines, chamfered gradient buttons and inputs, tone-coded stat cards with icons and top accent strips, status-tinted session cards with a dedicated stale state, a structured handoff details box (continuation target, context chips, unanswered request excerpt, expandable message seed), and upgraded diagnostics, modal, toast, footer, route map, and responsive layouts. The topbar un-sticks below 980px.
 
-- **Protection** — master switch, lane selector, current egress IP with WARP metadata, Hop now / Test quota / Check IP.
+The v2.3.0 pass builds on it without changing the brand: a slow drifting aurora glow behind the grid, a **cockpit rail** in the topbar (guard beacon + state, blocked queue, proxy request count, active lane), a **live local-proxy telemetry** block inside Protection (requests/in-flight, data moved up/down, proxy errors, uptime), faint ghost icons and accent feet on stat cards, a live event badge in Activity, tile-backed route-node icons with hover lift, sheen on primary/amber buttons, and higher-contrast text labels.
+
+- **Protection** — master switch, lane selector, current egress IP with WARP metadata, Hop now / Test quota / Check IP, and live local-proxy telemetry.
 - **Guard** — blocked count, quick toggles (Auto-resume, Probe first, Auto-hop), current state, next action, last tick, spent-IP streak, last probe, Nudge guard / Settings.
 - **Stat cards** — blocked sessions, resolved, **Continued fresh** (actual continuations with old chats retired/closed), egress hops, free probes.
 - **Sessions** — recovery queue with status badges (`Blocked`, `Stale chat`, `Resumed`, `Continued`), model, attempt/continuation counts, reset/next-try times, per-session **Continue fresh** and **Retry old chat** actions, and handoff details. Stale chats show the continuation target and the compact context that was carried over; superseded legacy forks are shown in a muted info state.
@@ -275,13 +313,13 @@ State housekeeping: expired burn entries are pruned, finished sessions older tha
 
 ## Tests
 
-The suite covers URL parsing/redaction, settings persistence/validation, proxy tunneling and upstream SOCKS5/HTTP authentication, WARP/Tor/custom/direct lane logic, SQLite/log watchers, full guard state transitions (including fresh-continuation, stale/supersede, transient-ignore, and cooldown regressions), compact-context seed building, probe/resume/continuation handoff, `service.json` wiring/backups/restoration, server auth/CSP/endpoints, and the desktop host/icon/CLI defaults — using temporary environments and local fake servers; no real WARP, Tor, or OpenCode needed.
+The suite covers URL parsing/redaction, settings persistence/validation (including state reload of sessions/burned/transient maps), proxy tunneling and upstream SOCKS5/HTTP authentication, WARP/Tor/custom/direct lane logic, SQLite/log watchers, full guard state transitions (including fresh-continuation, stale/supersede, transient-ignore, cooldown, and restart re-detection regressions), compact-context seed building, probe/resume/continuation handoff, `service.json` wiring/backups/restoration, server auth/CSP/endpoints, and the desktop host/icon/CLI defaults — using temporary environments and local fake servers; no real WARP, Tor, or OpenCode needed.
 
 ```bat
 py -3 -m unittest discover -s tests -t .
 ```
 
-Expected: **132 tests pass** (about 50 seconds on Windows).
+Expected: **134 tests pass** (about 55 seconds on Windows).
 
 ---
 
@@ -293,6 +331,7 @@ CouchHop/
   build-app.cmd           One-step PyInstaller build for CouchHop.exe
   couchhop.cmd            Console launcher (py -3 or python)
   launch.pyw              Console-free desktop launcher (pythonw / double-click)
+  version_info.txt        Windows version resource (file/product version 2.3.0) for PyInstaller
   pyproject.toml          Packaging metadata; pywebview>=6.2,<7 for the native window
   README.md
   LICENSE                 MIT
@@ -301,8 +340,11 @@ CouchHop/
     couchhop.ico          Multi-size Windows icon (16–256)
     couchhop.png          App icon raster
     couchhop-512.png / couchhop-1024.png
-    screenshot.png        Live desktop window capture for README
+    screenshot.png        Framed README hero (demo data, documentation IPs)
     banner.png            README promo banner
+    shot-recovery.png     README composite: sessions queue + live feed
+    shot-routing.png      README composite: egress route + recovery pipeline
+    shot-diagnostics.png  README composite: system diagnostics
   src/couchhop/
     __main__.py           Entry point: desktop window by default, attach-to-existing, headless mode
     desktop.py            Native pywebview / Edge WebView2 window host + app-window fallback, icon lookup
@@ -349,13 +391,13 @@ It runs the equivalent of:
 ```bat
 py -3 -m pip install "pywebview>=6.2,<7" pyinstaller
 py -3 -m PyInstaller --noconfirm --clean --onefile --windowed --name CouchHop ^
-  --icon "assets\couchhop.ico" --paths src ^
-  --add-data "assets;assets" --add-data "src\couchhop\web;couchhop\web" ^
+  --icon "assets\couchhop.ico" --version-file "version_info.txt" --paths src ^
+  --add-data "assets\couchhop.ico;assets" --add-data "src\couchhop\web;couchhop\web" ^
   --collect-all webview launch.pyw
 copy /y dist\CouchHop.exe CouchHop.exe
 ```
 
-The result is a windowed, single-file `CouchHop.exe` with the chamfer icon embedded as its executable, taskbar, and window icon.
+The result is a windowed, single-file `CouchHop.exe` with the chamfer icon embedded as its executable, taskbar, and window icon, plus Windows version metadata (`FileVersion` / `ProductVersion` `2.3.0`). Only runtime files are bundled — the README banner and screenshots stay out of the executable.
 
 ---
 
@@ -377,9 +419,10 @@ The result is a windowed, single-file `CouchHop.exe` with the chamfer icon embed
 
 ## Versioning and publishing
 
-- Version: **2.2.0** in `src/couchhop/__init__.py` and `pyproject.toml`.
-- Git tag: **`v2.2.0`**.
-- The desktop app, branding, and v2.1.0 fork-lineage fix were published over the v2.0.0 tree on `main`; v2.2.0 adds fresh-continuation recovery and the polished UI while preserving all earlier commits and tags (`v1.1`–`v1.5`, `v2.0.0`, `v2.1.0`).
+- Version: **2.3.0** in `src/couchhop/__init__.py`, `pyproject.toml`, and `version_info.txt`.
+- Git tag: **`v2.3.0`**.
+- GitHub Release **`v2.3.0`** attaches the standalone `CouchHop.exe` and `CouchHop.exe.sha256`.
+- The desktop app, branding, and v2.1.0 fork-lineage fix were published over the v2.0.0 tree on `main`; v2.2.0 added fresh-continuation recovery and the polished UI, and v2.3.0 adds the animated cockpit/telemetry visual pass and standalone exe release while preserving all earlier commits and tags (`v1.1`–`v1.5`, `v2.0.0`, `v2.1.0`, `v2.2.0`).
 - Never commit `%LOCALAPPDATA%\CouchHop`, `service.json`, backups, probe/resume logs, proxy credentials, or local build outputs (`CouchHop.exe`, `dist/`, `build/`, `*.spec`).
 
 ## License

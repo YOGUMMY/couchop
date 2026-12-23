@@ -133,6 +133,50 @@ class SettingsStoreTests(TempEnvTestCase):
         self.assertIn("guard", st2.data)
         self.assertEqual(DEFAULT_SETTINGS["lane"], "warp")
 
+    def test_state_reload_keeps_sessions_burned_and_transient_maps(self) -> None:
+        app = self.make_app()
+        now = 1_700_000_000.0
+        app.state.data.update(
+            {
+                "burned": {"203.0.113.7": {"at": now, "until": now + 3600, "reason": "spent", "session": "ses_old"}},
+                "transient_sessions": {"ses_tmp": now},
+                "last_probe": {"ip": "203.0.113.7", "verdict": "works", "at": now},
+                "current_ip_info": {"warp": "on", "loc": "US", "colo": "IAD"},
+                "handoffs": [{"old": "ses_old", "new": "ses_new", "at": now}],
+                "sessions": {
+                    "ses_old": {
+                        "id": "ses_old",
+                        "title": "Old chat",
+                        "status": "handed_off",
+                        "handoff_to": "ses_new",
+                        "resolved_at": now,
+                        "attempts": 2,
+                    }
+                },
+                "guard": {"state": "watching", "custom_note": "kept"},
+                "stats": {"continuations": 3, "extra_stat": 9},
+            }
+        )
+        app.state.save()
+
+        from couchhop.settings import StateStore
+
+        st2 = StateStore(self.paths.state_file())
+        self.assertEqual(st2.data["sessions"]["ses_old"]["status"], "handed_off")
+        self.assertEqual(st2.data["sessions"]["ses_old"]["handoff_to"], "ses_new")
+        self.assertEqual(st2.data["burned"]["203.0.113.7"]["reason"], "spent")
+        self.assertEqual(st2.data["transient_sessions"]["ses_tmp"], now)
+        self.assertEqual(st2.data["last_probe"]["verdict"], "works")
+        self.assertEqual(st2.data["current_ip_info"]["warp"], "on")
+        self.assertEqual(st2.data["handoffs"][0]["new"], "ses_new")
+        # Defaults are still merged into structured sections.
+        self.assertEqual(st2.data["guard"]["state"], "watching")
+        self.assertEqual(st2.data["guard"]["custom_note"], "kept")
+        self.assertIn("backoff_until", st2.data["guard"])
+        self.assertEqual(st2.data["stats"]["continuations"], 3)
+        self.assertEqual(st2.data["stats"]["extra_stat"], 9)
+        self.assertIn("resumes", st2.data["stats"])
+
 
 class EgressTests(TempEnvTestCase):
     def setUp(self) -> None:

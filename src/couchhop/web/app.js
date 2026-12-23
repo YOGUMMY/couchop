@@ -49,6 +49,9 @@
     file: '<path d="M6 3h8l4 4v14H6V3z"/><path d="M14 3v4h4"/>',
     wifi: '<path d="M4 9a13 13 0 0 1 16 0"/><path d="M7 12.5a8 8 0 0 1 10 0"/><path d="M10 16a3 3 0 0 1 4 0"/><path d="M12 19h.01"/>',
     lock: '<rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+    arrowUp: '<path d="M12 19V5"/><path d="m6 11 6-6 6 6"/>',
+    arrowDown: '<path d="M12 5v14"/><path d="m18 13-6 6-6-6"/>',
+    pulse: '<path d="M3 12h4l2.5-7 4.5 14 2.5-7H21"/>',
   };
 
   function icon(name) {
@@ -342,11 +345,17 @@
   function renderTopbar(data) {
     const protPill = $("#pill-protection");
     const wirePill = $("#pill-wiring");
+    const rail = $("#topbar-rail");
     if (!state.connected) {
       setPill(protPill, "bad", "OFFLINE");
       setPill(wirePill, "dim", "NO LINK");
+      if (rail) {
+        rail.innerHTML = `<div class="rail-item rail-offline"><span class="live-beacon bad"></span><span class="rail-v">Backend unreachable</span></div>`;
+        rail.classList.add("is-offline");
+      }
       return;
     }
+    if (rail) rail.classList.remove("is-offline");
     const on = Boolean(data.app.protection);
     setPill(protPill, on ? "ok" : "dim", on ? "PROTECTED" : "PAUSED");
     if (protPill) protPill.title = on ? "Protection is on" : "Protection is paused";
@@ -358,8 +367,35 @@
         : data.opencode.wiring.foreign_proxy
           ? `OpenCode is using another proxy: ${data.opencode.wiring.proxy_url || "unknown"}`
           : data.opencode.wiring.exists
-            ? "OpenCode service.json has no proxy configured"
+            ? "OpenCode service.json has no proxy configuration"
             : "OpenCode service.json was not found";
+    }
+    if (rail) {
+      const gi = guardInfo(data.guard || {});
+      const blocked = Number(data.stats?.blocked_count) || 0;
+      const requests = Number(data.proxy?.total) || 0;
+      const lane = data.egress?.label || laneShort(data.egress?.active || "");
+      const guardBeacon = gi.tone === "ok" ? "" : gi.tone === "warn" ? "amber" : gi.tone === "bad" ? "bad" : "dim";
+      rail.innerHTML = `
+        <div class="rail-item" title="Guard state">
+          <span class="rail-k"><span class="live-beacon ${guardBeacon}"></span>Guard</span>
+          <span class="rail-v ${gi.tone === "ok" ? "ok" : gi.tone === "warn" ? "warn" : ""}">${esc(gi.label)}</span>
+        </div>
+        <span class="rail-div" aria-hidden="true"></span>
+        <div class="rail-item" title="Blocked session queue">
+          <span class="rail-k">Queue</span>
+          <span class="rail-v ${blocked ? "warn" : "ok"}">${blocked} blocked</span>
+        </div>
+        <span class="rail-div" aria-hidden="true"></span>
+        <div class="rail-item" title="Local proxy traffic">
+          <span class="rail-k">Proxy</span>
+          <span class="rail-v mono">${esc(requests)} req</span>
+        </div>
+        <span class="rail-div" aria-hidden="true"></span>
+        <div class="rail-item rail-lane" title="Active egress lane">
+          <span class="rail-k">Lane</span>
+          <span class="rail-v">${esc(lane)}</span>
+        </div>`;
     }
   }
 
@@ -425,6 +461,56 @@
     }
 
     const ipDisabled = !state.connected || !ip;
+
+    const px = data.proxy || {};
+    const totalReq = Number(px.total) || 0;
+    const activeReq = Number(px.active) || 0;
+    const proxyErrors = Number(px.errors) || 0;
+    const bytesUp = Number(px.bytes_up) || 0;
+    const bytesDown = Number(px.bytes_down) || 0;
+    const uptime = px.started_at ? Math.max(0, Date.now() / 1000 - Number(px.started_at)) : 0;
+    const proxyRunning = Boolean(px.running);
+    const telemetry = `<div class="telemetry">
+      <div class="telemetry-head">
+        <div class="telemetry-title"><span class="live-beacon ${proxyRunning ? "" : "bad"}"></span>Local proxy telemetry<span class="telemetry-sub">127.0.0.1:${esc(px.port || data.proxy.port || "")}</span></div>
+        <span class="live-tag ${proxyRunning ? "" : "bad"}">${proxyRunning ? "Live" : "Stopped"}</span>
+      </div>
+      <div class="telemetry-grid">
+        <div class="telemetry-tile">
+          <div class="telemetry-icon">${icon("server")}</div>
+          <div class="telemetry-copy">
+            <div class="telemetry-value">${esc(totalReq.toLocaleString())}</div>
+            <div class="telemetry-label">Requests</div>
+            <div class="telemetry-meta" title="${esc(activeReq)} connection${activeReq === 1 ? "" : "s"} in flight">${esc(activeReq)} in flight</div>
+          </div>
+        </div>
+        <div class="telemetry-tile tone-ok">
+          <div class="telemetry-icon">${icon("pulse")}</div>
+          <div class="telemetry-copy">
+            <div class="telemetry-value">${esc(fmtBytes(bytesUp + bytesDown))}</div>
+            <div class="telemetry-label">Data moved</div>
+            <div class="telemetry-meta telemetry-split" title="↑ ${esc(fmtBytes(bytesUp))} sent · ↓ ${esc(fmtBytes(bytesDown))} received"><span class="tx-up">${icon("arrowUp")}${esc(fmtBytes(bytesUp))}</span><span class="tx-down">${icon("arrowDown")}${esc(fmtBytes(bytesDown))}</span></div>
+          </div>
+        </div>
+        <div class="telemetry-tile ${proxyErrors ? "tone-bad" : "tone-ok"}">
+          <div class="telemetry-icon">${icon(proxyErrors ? "alert" : "shield")}</div>
+          <div class="telemetry-copy">
+            <div class="telemetry-value">${esc(proxyErrors.toLocaleString())}</div>
+            <div class="telemetry-label">Proxy errors</div>
+            <div class="telemetry-meta" title="${esc(px.last_error || "No proxy errors")}">${proxyErrors ? esc(px.last_error || "See diagnostics") : "Clean tunnel"}</div>
+          </div>
+        </div>
+        <div class="telemetry-tile">
+          <div class="telemetry-icon">${icon("clock")}</div>
+          <div class="telemetry-copy">
+            <div class="telemetry-value">${esc(fmtDuration(uptime))}</div>
+            <div class="telemetry-label">Uptime</div>
+            <div class="telemetry-meta">since startup</div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+
     panel.innerHTML = `
       <div class="panel-head">
         <div class="panel-head-copy">
@@ -463,6 +549,7 @@
           <span class="spacer"></span>
           <span class="badge badge-dim">${esc(probeSummary(data.last_probe))}</span>
         </div>
+        ${telemetry}
       </div>`;
   }
 
@@ -588,12 +675,14 @@
       },
     ];
     grid.innerHTML = cards.map((c) => `<div class="stat-card tone-${esc(c.tone || "neutral")}">
+      <div class="stat-ghost" aria-hidden="true">${icon(c.icon || "info")}</div>
       <div class="stat-top">
         <div class="stat-label">${esc(c.label)}</div>
         <div class="stat-icon">${icon(c.icon || "info")}</div>
       </div>
       <div class="stat-value ${c.cls}">${esc(c.value)}</div>
       <div class="stat-sub">${esc(c.sub)}</div>
+      <div class="stat-foot" aria-hidden="true"></div>
     </div>`).join("");
   }
 
@@ -771,6 +860,7 @@
           <div class="panel-sub">Newest first. Kept in CouchHop's local log.</div>
         </div>
         <div class="panel-actions">
+          <span class="badge badge-dim activity-count"><span class="live-beacon"></span>${events.length} event${events.length === 1 ? "" : "s"}</span>
           <button class="btn btn-ghost btn-sm" type="button" data-action="open-folder" data-which="data">${icon("folder")} Data folder</button>
         </div>
       </div>

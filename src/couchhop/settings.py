@@ -70,10 +70,14 @@ def _merge_defaults(defaults: dict[str, Any], loaded: Any) -> dict[str, Any]:
     out = copy.deepcopy(defaults)
     if isinstance(loaded, dict):
         for k, v in loaded.items():
-            if k in defaults and isinstance(defaults[k], dict) and isinstance(v, dict):
+            if k in defaults and isinstance(defaults[k], dict) and isinstance(v, dict) and defaults[k]:
+                # Merge known structured sections (guard, stats) while keeping
+                # any extra keys already stored inside them.
                 out[k] = _merge_defaults(defaults[k], v)
-            elif k in defaults:
-                out[k] = v
+            else:
+                # Empty-dict defaults mark free-form maps (sessions, burned,
+                # transient_sessions, last_probe, handoffs). Keep every entry.
+                out[k] = copy.deepcopy(v)
     return out
 
 
