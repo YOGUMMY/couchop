@@ -1,4 +1,4 @@
-"""Watch OpenCode's SQLite database and log for free-limit errors.
+"""Watch OpenCode's SQLite database and log for free-limit and connection errors.
 
 The database is opened read-only. The log is tailed from its current end.
 Probe chats created by CouchHop (and old openhop probe chats) are ignored.
@@ -10,6 +10,8 @@ import re
 import sqlite3
 import threading
 import time
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from .opencode import model_to_string
@@ -18,6 +20,10 @@ from .util import now_ms
 _SESSION_LOG_RE = re.compile(r"sessionID=(ses_[A-Za-z0-9]+)")
 _SESSION_JSON_RE = re.compile(r'"sessionID"\s*:\s*"(ses_[A-Za-z0-9]+)"')
 _FREE_LIMIT_MARKERS = ("free usage limit", "freeusagelimit", "provider.free-limit", "free-limit")
+_REFUSED_MARKERS = ("econnrefused", "err_connection_refused", "winerror 10061")
+_LOG_TIMESTAMP_RE = re.compile(r"timestamp=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)")
+_REFUSED_LOOKBACK_SECONDS = 30 * 60.0
+_REFUSED_TAIL_BYTES = 512 * 1024
 
 
 class OpenCodeWatcher:
@@ -118,6 +124,53 @@ class OpenCodeWatcher:
             self._log_offset = log.stat().st_size if log.is_file() else 0
         except OSError:
             self._log_offset = 0
+        self._scan_recent_refused(log)
+
+    @staticmethod
+    def _parse_log_timestamp(raw: str) -> float:
+        try:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _scan_recent_refused(self, log: Path) -> None:
+        """Repair connections after recent ECONNREFUSED errors from a prior run."""
+        if not log.is_file():
+            return
+        try:
+            with open(log, "rb") as fh:
+                fh.seek(0, 2)
+                size = fh.tell()
+                fh.seek(max(0, size - _REFUSED_TAIL_BYTES))
+                data = fh.read()
+        except OSError:
+            return
+        low = data.lower()
+        if not any(marker.encode("ascii") in low for marker in _REFUSED_MARKERS):
+            return
+        cutoff = time.time() - _REFUSED_LOOKBACK_SECONDS
+        newest = 0.0
+        for raw_line in data.split(b"\n"):
+            line = raw_line.decode("utf-8", errors="replace")
+            line_low = line.lower()
+            if not any(marker in line_low for marker in _REFUSED_MARKERS):
+                continue
+            m = _LOG_TIMESTAMP_RE.search(line)
+            if not m:
+                continue
+            ts = self._parse_log_timestamp(m.group(1))
+            if ts >= cutoff and ts > newest:
+                newest = ts
+        if newest:
+            self._report_refused(source="log-scan")
+
+    def _report_refused(self, *, source: str) -> None:
+        fn = getattr(self.app, "on_connection_refused", None)
+        if callable(fn):
+            try:
+                fn(source=source)
+            except Exception as exc:
+                self._warn(f"Could not schedule connection auto-repair: {exc}")
 
     # ------------------------------------------------------------------ DB polling
     def _poll_db(self) -> None:
@@ -213,6 +266,8 @@ class OpenCodeWatcher:
         for raw in parts:
             line = raw.rstrip(b"\r").decode("utf-8", errors="replace")
             low = line.lower()
+            if any(marker in low for marker in _REFUSED_MARKERS):
+                self._report_refused(source="log")
             if not any(marker in low for marker in _FREE_LIMIT_MARKERS):
                 continue
             m = _SESSION_LOG_RE.search(line) or _SESSION_JSON_RE.search(line)

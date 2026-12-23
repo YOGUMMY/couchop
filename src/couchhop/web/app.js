@@ -68,29 +68,26 @@
   function syncOverviewLayout() {
     const topbarRight = document.querySelector(".topbar-right");
     const dock = $("#overview-hero-dock");
-    const bellSlot = $("#overview-bell-slot");
     const bell = document.querySelector(".bell-wrap");
     if (!topbarRight || !bell) return;
     const desktopSimple = document.body.classList.contains("has-titlebar") && document.body.dataset.view === "simple";
-    const dockItems = [$("#pill-protection"), $("#pill-wiring"), document.querySelector(".view-switch")].filter(Boolean);
+    const items = [
+      $("#pill-protection"),
+      $("#pill-wiring"),
+      document.querySelector(".view-switch"),
+      $("#btn-settings"),
+    ].filter(Boolean);
     if (desktopSimple) {
       if (dock) {
-        for (const el of dockItems) {
+        for (const el of [...items, bell]) {
           if (el.parentElement !== dock) dock.appendChild(el);
         }
       }
-      if (bellSlot && bell.parentElement !== bellSlot) bellSlot.appendChild(bell);
       return;
     }
-    // Advanced view or browser fallback: controls live back in the top bar,
-    // with the bell last so the original order is preserved.
+    // Advanced view or browser fallback: controls return to the top bar in order.
     if (bell.parentElement !== topbarRight) topbarRight.appendChild(bell);
-    const anchor = bell;
-    for (const el of dockItems) {
-      if (el.parentElement !== topbarRight || el.nextElementSibling !== anchor) {
-        topbarRight.insertBefore(el, anchor);
-      }
-    }
+    for (const el of items) topbarRight.insertBefore(el, bell);
   }
 
   /* ------------------------------------------------------------------ icons */
@@ -133,7 +130,7 @@
 
   function icon(name) {
     const body = ICONS[name] || ICONS.info;
-    return `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+    return `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
   }
 
   /* ------------------------------------------------------------------ text */
@@ -348,25 +345,25 @@
   }
 
   function wiringInfo(wiring) {
-    if (wiring?.wired_to_couchhop) return { tone: "ok", text: "COUCHHOP WIRED" };
-    if (wiring?.foreign_proxy) return { tone: "warn", text: "OTHER PROXY" };
-    if (wiring?.error) return { tone: "bad", text: "CONFIG ERROR" };
-    if (wiring?.exists) return { tone: "info", text: "DIRECT" };
-    return { tone: "bad", text: "NO CONFIG" };
+    if (wiring?.wired_to_couchhop) return { tone: "ok", text: "Wired" };
+    if (wiring?.foreign_proxy) return { tone: "warn", text: "Other proxy" };
+    if (wiring?.error) return { tone: "bad", text: "Config error" };
+    if (wiring?.exists) return { tone: "info", text: "Direct" };
+    return { tone: "bad", text: "No config" };
   }
 
   function guardInfo(guard) {
-    if (!guard?.running) return { label: "STOPPED", tone: "bad" };
+    if (!guard?.running) return { label: "Stopped", tone: "bad" };
     const map = {
-      off: ["PAUSED", "dim"],
-      idle: ["IDLE", "dim"],
-      watching: ["WATCHING", "ok"],
-      probing: ["PROBING", "info"],
-      resuming: ["RECOVERING", "info"],
-      hopping: ["HOPPING", "info"],
-      backoff: ["COOLING DOWN", "warn"],
+      off: ["Paused", "dim"],
+      idle: ["Idle", "dim"],
+      watching: ["Watching", "ok"],
+      probing: ["Probing", "info"],
+      resuming: ["Recovering", "info"],
+      hopping: ["Hopping", "info"],
+      backoff: ["Cooling down", "warn"],
     };
-    const [label, tone] = map[guard.state] || ["IDLE", "dim"];
+    const [label, tone] = map[guard.state] || ["Idle", "dim"];
     return { label, tone };
   }
 
@@ -536,8 +533,8 @@
     const laneAvailable = Boolean(egress.lanes?.[active]?.available);
 
     let tone = "ok";
-    let title = "You’re protected";
-    let sub = `OpenCode is routed through ${lane} and auto-recovery is watching for free limits.`;
+    let title = "Protection is on";
+    let sub = `OpenCode is routed through ${lane}. Auto recovery is watching for free limits.`;
     if (!state.connected) {
       tone = "warn";
       title = "Reconnecting to CouchHop";
@@ -546,8 +543,8 @@
       tone = "idle";
       title = "Protection is paused";
       sub = foreign
-        ? "OpenCode is using another proxy right now. Turn protection on to route it through CouchHop."
-        : "OpenCode is on its normal connection. Turn protection on to use a fresh egress and automatic limit recovery.";
+        ? "OpenCode is using another proxy. Turn protection on to route it through CouchHop."
+        : "OpenCode is on its normal connection. Turn protection on to use a clean egress and automatic recovery.";
     } else if (!wired) {
       tone = "warn";
       title = "OpenCode needs wiring";
@@ -564,12 +561,6 @@
         : `${lane} is not ready right now. Run Fix everything or choose another lane in Advanced.`;
     }
 
-    const statusLabel = !state.connected
-      ? "Reconnecting"
-      : on
-        ? (wired ? (blocked > 0 ? "Recovering" : "Active") : "Needs wiring")
-        : "Paused";
-    const heroIcon = tone === "ok" ? "shield" : tone === "idle" ? "power" : "alert";
     const egressFacts = [];
     if (ip) {
       if (info.warp) egressFacts.push(`WARP ${info.warp}`);
@@ -596,17 +587,16 @@
     const guardSub = !on ? "Paused with protection" : blocked ? "Recovery in progress" : titleCase(String(g.last_note || "Watching for blocked sessions"));
     const guardTone = gi.tone === "ok" ? "ok" : gi.tone === "warn" ? "warn" : gi.tone === "bad" ? "bad" : "";
     const wireSub = wired
-      ? `Proxy 127.0.0.1:${proxyPort} · wired`
+      ? `127.0.0.1:${proxyPort} · wired`
       : foreign
         ? "Another proxy is configured"
-        : wiring.exists ? "Service config has no proxy" : "No service config yet";
+        : wiring.exists ? "No proxy configured" : "No service config yet";
     const routeTone = on && wired ? "ok" : "warn";
     const sessionsTone = blocked > 0 ? "warn" : "ok";
 
     hero.className = `overview-hero ov-hero-${tone}`;
     heroBody.innerHTML = `
       <div class="ov-hero-main">
-        <div class="ov-hero-icon">${icon(heroIcon)}</div>
         <div class="ov-hero-copy">
           <div class="ov-kicker">OpenCode protection</div>
           <h1 class="ov-hero-title">${esc(title)}</h1>
@@ -640,32 +630,21 @@
     if (actions) {
       const laneRotates = active === "warp" || active === "tor";
       const canHop = laneRotates && !busy && state.connected;
-      const hopSub = active === "warp"
-        ? "Rotate WARP and keep your chats"
-        : active === "tor"
-          ? "Get a fresh Tor exit address"
-          : "Not available on this lane";
-      const fixSub = wired
-        ? "Recheck route, wiring and guard"
-        : "Wire OpenCode and restore protection";
       const launchSub = state.connected
-        ? (on && wired ? "Open the app, already protected" : "Open OpenCode with CouchHop ready")
-        : "Open OpenCode";
+        ? (on && wired ? "Opens with CouchHop active" : "Opens with CouchHop ready")
+        : "Reconnect to launch";
       actions.innerHTML = `
         <button class="ov-action ov-action-primary" id="btn-launch" type="button" data-action="launch">
           <span class="ov-action-icon">${icon("play")}</span>
           <span class="ov-action-copy"><span class="ov-action-title">Launch OpenCode</span><span class="ov-action-sub">${esc(launchSub)}</span></span>
-          <span class="ov-action-arrow">${icon("arrowRight")}</span>
         </button>
-        <button class="ov-action" id="btn-hop" type="button" data-action="hop" ${canHop ? "" : "disabled"} title="${esc(canHop ? "Rotate the egress IP now" : laneRotates ? "Wait for CouchHop to finish its current task" : "This egress lane has no rotation hook")}">
+        <button class="ov-action" id="btn-hop" type="button" data-action="hop" ${canHop ? "" : "disabled"} title="${esc(canHop ? (active === "tor" ? "Get a fresh Tor exit address" : "Rotate the WARP egress IP now") : laneRotates ? "Wait for CouchHop to finish its current task" : "This egress lane has no rotation hook")}">
           <span class="ov-action-icon">${icon("hop")}</span>
-          <span class="ov-action-copy"><span class="ov-action-title">Hop now</span><span class="ov-action-sub">${esc(hopSub)}</span></span>
-          <span class="ov-action-arrow">${icon("arrowRight")}</span>
+          <span class="ov-action-copy"><span class="ov-action-title">Hop now</span></span>
         </button>
-        <button class="ov-action" id="btn-fix" type="button" data-action="fix" ${state.connected && !busy ? "" : "disabled"}>
+        <button class="ov-action" id="btn-fix" type="button" data-action="fix" ${state.connected && !busy ? "" : "disabled"} title="${esc(wired ? "Recheck route, wiring and guard" : "Wire OpenCode and restore protection")}">
           <span class="ov-action-icon">${icon("wrench")}</span>
-          <span class="ov-action-copy"><span class="ov-action-title">Fix everything</span><span class="ov-action-sub">${esc(fixSub)}</span></span>
-          <span class="ov-action-arrow">${icon("arrowRight")}</span>
+          <span class="ov-action-copy"><span class="ov-action-title">Fix everything</span></span>
         </button>`;
     }
 
@@ -674,16 +653,15 @@
         <div class="ov-card-head">
           <div>
             <div class="ov-card-title">Protection essentials</div>
-            <div class="ov-card-sub">The switches that matter day to day — nothing extra.</div>
+            <div class="ov-card-sub">The switches that run day to day.</div>
           </div>
-          <button class="btn btn-ghost btn-sm" type="button" data-action="settings">${icon("sliders")} Settings</button>
         </div>
         <div class="setting-row setting-row-main">
           <div class="setting-copy">
-            <div class="setting-title">Protection<span class="setting-tag ${on ? "on" : ""}">${on ? "ON" : "OFF"}</span></div>
+            <div class="setting-title">Protection</div>
             <div class="setting-desc">${esc(on ? (wired ? `Routing OpenCode through ${lane}.` : "Protection is on, but OpenCode still needs wiring.") : "Paused — OpenCode uses its normal connection.")}</div>
           </div>
-          <button class="switch big" type="button" role="switch" aria-checked="${on}" aria-label="Toggle protection" data-action="toggle-protection"></button>
+          <button class="switch" type="button" role="switch" aria-checked="${on}" aria-label="Toggle protection" data-action="toggle-protection"></button>
         </div>
         ${settingRow("auto_resume", "Auto recovery", "Retry the old chat, then continue fresh automatically.", settings.auto_resume)}
         ${settingRow("probe_before_resume", "Probe first", "Test a throwaway probe chat before touching real chats.", settings.probe_before_resume)}
@@ -709,16 +687,12 @@
             <div class="ov-card-title">Recent activity</div>
             <div class="ov-card-sub">${events.length} event${events.length === 1 ? "" : "s"} kept locally · ${unread} unread alert${unread === 1 ? "" : "s"}</div>
           </div>
-          <button class="btn btn-ghost btn-sm ov-alert-btn" type="button" data-action="notifications" aria-label="Open notifications">
-            ${icon("bell")}<span>Alerts</span>${unread ? `<span class="ov-unread">${unread > 99 ? "99+" : unread}</span>` : ""}
-          </button>
         </div>
         ${slice.length
           ? `<div class="ov-feed">${rows}</div>`
           : `<div class="ov-empty">${icon("activity")}<span>No activity yet. Hops, probes and recoveries will appear here as CouchHop works.</span></div>`}
         <div class="ov-recent-foot">
           <span class="ov-recent-note">${esc(probeSummary(data.last_probe))}</span>
-          <button class="link-inline" type="button" data-action="set-view" data-view="advanced">View all activity ${icon("arrowRight")}</button>
         </div>`;
     }
   }
@@ -728,8 +702,8 @@
     const wirePill = $("#pill-wiring");
     const rail = $("#topbar-rail");
     if (!state.connected) {
-      setPill(protPill, "bad", "OFFLINE");
-      setPill(wirePill, "dim", "NO LINK");
+      setPill(protPill, "bad", "Offline");
+      setPill(wirePill, "dim", "No link");
       if (rail) {
         rail.innerHTML = `<div class="rail-item rail-offline"><span class="live-beacon bad"></span><span class="rail-v">Backend unreachable</span></div>`;
         rail.classList.add("is-offline");
@@ -739,7 +713,7 @@
     if (rail) rail.classList.remove("is-offline");
     syncBell(data);
     const on = Boolean(data.app.protection);
-    setPill(protPill, on ? "ok" : "dim", on ? "PROTECTED" : "PAUSED");
+    setPill(protPill, on ? "ok" : "dim", on ? "On" : "Paused");
     if (protPill) protPill.title = on ? "Protection is on" : "Protection is paused";
     const wi = wiringInfo(data.opencode.wiring);
     setPill(wirePill, wi.tone, wi.text);
@@ -809,7 +783,7 @@
     const laneButtons = ["warp", "tor", "custom", "direct"].map((id) => {
       const lane = egress.lanes?.[id] || { available: false, label: id, detail: "" };
       const isActive = id === active;
-      const stateText = isActive ? "ACTIVE" : lane.available ? "READY" : "OFFLINE";
+      const stateText = isActive ? "Active" : lane.available ? "Ready" : "Offline";
       const stateClass = isActive ? "" : lane.available ? "ok" : "warn";
       return `<button class="lane-btn ${isActive ? "active" : ""} ${lane.available ? "" : "unavailable"}" type="button" data-action="lane" data-lane="${id}" title="${esc(lane.detail || lane.label || id)}">
         <span class="lane-icon">${icon(laneIcon(id))}</span>
@@ -854,41 +828,29 @@
     const proxyRunning = Boolean(px.running);
     const telemetry = `<div class="telemetry">
       <div class="telemetry-head">
-        <div class="telemetry-title"><span class="live-beacon ${proxyRunning ? "" : "bad"}"></span>Local proxy telemetry<span class="telemetry-sub">127.0.0.1:${esc(px.port || data.proxy.port || "")}</span></div>
+        <div class="telemetry-title"><span class="live-beacon ${proxyRunning ? "" : "bad"}"></span>Local proxy<span class="telemetry-sub">127.0.0.1:${esc(px.port || data.proxy.port || "")}</span></div>
         <span class="live-tag ${proxyRunning ? "" : "bad"}">${proxyRunning ? "Live" : "Stopped"}</span>
       </div>
       <div class="telemetry-grid">
         <div class="telemetry-tile">
-          <div class="telemetry-icon">${icon("server")}</div>
-          <div class="telemetry-copy">
-            <div class="telemetry-value">${esc(totalReq.toLocaleString())}</div>
-            <div class="telemetry-label">Requests</div>
-            <div class="telemetry-meta" title="${esc(activeReq)} connection${activeReq === 1 ? "" : "s"} in flight">${esc(activeReq)} in flight</div>
-          </div>
-        </div>
-        <div class="telemetry-tile tone-ok">
-          <div class="telemetry-icon">${icon("pulse")}</div>
-          <div class="telemetry-copy">
-            <div class="telemetry-value">${esc(fmtBytes(bytesUp + bytesDown))}</div>
-            <div class="telemetry-label">Data moved</div>
-            <div class="telemetry-meta telemetry-split" title="↑ ${esc(fmtBytes(bytesUp))} sent · ↓ ${esc(fmtBytes(bytesDown))} received"><span class="tx-up">${icon("arrowUp")}${esc(fmtBytes(bytesUp))}</span><span class="tx-down">${icon("arrowDown")}${esc(fmtBytes(bytesDown))}</span></div>
-          </div>
-        </div>
-        <div class="telemetry-tile ${proxyErrors ? "tone-bad" : "tone-ok"}">
-          <div class="telemetry-icon">${icon(proxyErrors ? "alert" : "shield")}</div>
-          <div class="telemetry-copy">
-            <div class="telemetry-value">${esc(proxyErrors.toLocaleString())}</div>
-            <div class="telemetry-label">Proxy errors</div>
-            <div class="telemetry-meta" title="${esc(px.last_error || "No proxy errors")}">${proxyErrors ? esc(px.last_error || "See diagnostics") : "Clean tunnel"}</div>
-          </div>
+          <div class="telemetry-value">${esc(totalReq.toLocaleString())}</div>
+          <div class="telemetry-label">Requests</div>
+          <div class="telemetry-meta" title="${esc(activeReq)} connection${activeReq === 1 ? "" : "s"} in flight">${esc(activeReq)} in flight</div>
         </div>
         <div class="telemetry-tile">
-          <div class="telemetry-icon">${icon("clock")}</div>
-          <div class="telemetry-copy">
-            <div class="telemetry-value">${esc(fmtDuration(uptime))}</div>
-            <div class="telemetry-label">Uptime</div>
-            <div class="telemetry-meta">since startup</div>
-          </div>
+          <div class="telemetry-value">${esc(fmtBytes(bytesUp + bytesDown))}</div>
+          <div class="telemetry-label">Data moved</div>
+          <div class="telemetry-meta telemetry-split" title="${esc(fmtBytes(bytesUp))} sent · ${esc(fmtBytes(bytesDown))} received"><span>${esc(fmtBytes(bytesUp))} up</span><span>${esc(fmtBytes(bytesDown))} down</span></div>
+        </div>
+        <div class="telemetry-tile ${proxyErrors ? "tone-bad" : "tone-ok"}">
+          <div class="telemetry-value">${esc(proxyErrors.toLocaleString())}</div>
+          <div class="telemetry-label">Proxy errors</div>
+          <div class="telemetry-meta" title="${esc(px.last_error || "No proxy errors")}">${proxyErrors ? esc(px.last_error || "See diagnostics") : "Clean tunnel"}</div>
+        </div>
+        <div class="telemetry-tile">
+          <div class="telemetry-value">${esc(fmtDuration(uptime))}</div>
+          <div class="telemetry-label">Uptime</div>
+          <div class="telemetry-meta">since startup</div>
         </div>
       </div>
     </div>`;
@@ -896,9 +858,9 @@
     panel.innerHTML = `
       <div class="panel-head">
         <div class="panel-head-copy">
-          <div class="eyebrow">Egress control</div>
+          <div class="eyebrow">Egress</div>
           <h2 class="panel-title">Protection</h2>
-          <div class="panel-sub">Route OpenCode through a fresh egress and recover blocked sessions automatically.</div>
+          <div class="panel-sub">Route OpenCode through a clean egress and recover blocked sessions automatically.</div>
         </div>
         <div class="panel-actions">
           <span class="badge ${laneAvailable ? "badge-resolved" : "badge-blocked"}">${esc(egress.label || laneShort(active))}</span>
@@ -910,7 +872,7 @@
             <div class="toggle-title">${on ? "Protection is on" : "Protection is paused"}</div>
             <div class="toggle-desc">${esc(desc)}</div>
           </div>
-          <button class="switch big" type="button" role="switch" aria-checked="${on}" aria-label="Toggle protection" data-action="toggle-protection"></button>
+          <button class="switch" type="button" role="switch" aria-checked="${on}" aria-label="Toggle protection" data-action="toggle-protection"></button>
         </div>
         ${banners.join("")}
         <div class="lane-grid" role="group" aria-label="Egress lane">${laneButtons}</div>
@@ -926,10 +888,10 @@
           </div>
         </div>
         <div class="action-row">
-          <button class="btn btn-amber" type="button" data-action="hop" ${(active !== "warp" && active !== "tor") || busy || !state.connected ? "disabled" : ""} title="${active === "warp" || active === "tor" ? "Rotate the egress IP now" : "This lane has no rotation hook"}">${icon("hop")} Hop now</button>
+          <button class="btn" type="button" data-action="hop" ${(active !== "warp" && active !== "tor") || busy || !state.connected ? "disabled" : ""} title="${active === "warp" || active === "tor" ? "Rotate the egress IP now" : "This lane has no rotation hook"}">${icon("hop")} Hop now</button>
           <button class="btn" type="button" data-action="probe" ${busy || probeRunning || !state.connected ? "disabled" : ""} title="Open a fresh archived probe chat to test free quota">${icon("activity")} ${probeRunning ? "Probing…" : "Test quota"}</button>
           <span class="spacer"></span>
-          <span class="badge badge-dim">${esc(probeSummary(data.last_probe))}</span>
+          <span class="probe-note">${esc(probeSummary(data.last_probe))}</span>
         </div>
         ${telemetry}
       </div>`;
@@ -939,7 +901,7 @@
     const on = Boolean(value);
     return `<div class="setting-row">
       <div class="setting-copy">
-        <div class="setting-title">${esc(title)}<span class="setting-tag ${on ? "on" : ""}">${on ? "ON" : "OFF"}</span></div>
+        <div class="setting-title">${esc(title)}</div>
         <div class="setting-desc">${esc(desc)}</div>
       </div>
       <button class="switch" type="button" role="switch" aria-checked="${on}" aria-label="${esc(title)}" data-action="quick-setting" data-setting="${esc(key)}"></button>
@@ -973,9 +935,9 @@
     panel.innerHTML = `
       <div class="panel-head">
         <div class="panel-head-copy">
-          <div class="eyebrow">Auto recovery</div>
-          <h2 class="panel-title">Guard</h2>
-          <div class="panel-sub">Retries blocked chats once, then continues them in a brand-new chat seeded with compact context.</div>
+          <div class="eyebrow">Guard</div>
+          <h2 class="panel-title">Auto recovery</h2>
+          <div class="panel-sub">Retries a blocked chat once, then continues it in a fresh chat seeded with compact context.</div>
         </div>
         <div class="panel-actions"><span class="pill pill-${gi.tone}"><span class="dot"></span><span class="pill-text">${esc(gi.label)}</span></span></div>
       </div>
@@ -995,7 +957,6 @@
       </div>
       <div class="guard-footer">
         <button class="btn btn-sm" type="button" data-action="wake">${icon("zap")} Nudge guard</button>
-        <button class="btn btn-sm btn-ghost" type="button" data-action="settings">${icon("sliders")} Settings</button>
       </div>`;
   }
 
@@ -1061,14 +1022,9 @@
       },
     ];
     grid.innerHTML = cards.map((c) => `<div class="stat-card tone-${esc(c.tone || "neutral")}">
-      <div class="stat-ghost" aria-hidden="true">${icon(c.icon || "info")}</div>
-      <div class="stat-top">
-        <div class="stat-label">${esc(c.label)}</div>
-        <div class="stat-icon">${icon(c.icon || "info")}</div>
-      </div>
+      <div class="stat-label">${esc(c.label)}</div>
       <div class="stat-value ${c.cls}">${esc(c.value)}</div>
       <div class="stat-sub">${esc(c.sub)}</div>
-      <div class="stat-foot" aria-hidden="true"></div>
     </div>`).join("");
   }
 
@@ -1212,7 +1168,6 @@
     panel.innerHTML = `
       <div class="panel-head">
         <div class="panel-head-copy">
-          <div class="eyebrow">Recovery queue</div>
           <h2 class="panel-title">Sessions</h2>
           <div class="panel-sub">Free-limit hits from OpenCode's database and log. Old chats get one retry on clean quota; if they still fail, CouchHop continues them in a fresh top-level chat with compact context.</div>
         </div>
@@ -1241,9 +1196,8 @@
     panel.innerHTML = `
       <div class="panel-head">
         <div class="panel-head-copy">
-          <div class="eyebrow">Live feed</div>
           <h2 class="panel-title">Activity</h2>
-          <div class="panel-sub">Newest first. Kept in CouchHop's local log.</div>
+          <div class="panel-sub">Newest first, kept in CouchHop's local log.</div>
         </div>
         <div class="panel-actions">
           <span class="badge badge-dim activity-count"><span class="live-beacon"></span>${events.length} event${events.length === 1 ? "" : "s"}</span>
@@ -1287,7 +1241,7 @@
     const internetDetail = egress.ip ? "IP verified" : "unknown";
 
     const node = (tone, iconName, name, detail) => `<div class="route-node ${tone}">
-      <div class="rn-icon">${icon(iconName)}</div>
+      <span class="rn-dot"></span>
       <div class="rn-name">${esc(name)}</div>
       <div class="rn-detail">${esc(detail)}</div>
     </div>`;
@@ -1299,7 +1253,10 @@
       const detail = lane.detail || (lane.available ? "Ready" : "Not available");
       let extra = "";
       if (id === "warp") {
-        extra = `<button class="btn btn-ghost btn-sm" type="button" data-action="warp-repair" ${(!egress.warp?.installed || !canClick) ? "disabled" : ""}>${icon("wrench")} Repair</button>`;
+        const warpInfo = egress.warp || {};
+        const warpInstalling = Boolean((egress.warp_install || {}).busy);
+        const warpLabel = warpInfo.installed ? "Repair" : (warpInstalling ? "Installing…" : "Install WARP");
+        extra = `<button class="btn btn-ghost btn-sm" type="button" data-action="warp-repair" ${(!canClick || warpInstalling) ? "disabled" : ""}>${icon("wrench")} ${warpLabel}</button>`;
       } else if (id === "custom") {
         extra = `<button class="btn btn-ghost btn-sm" type="button" data-action="edit-custom" ${canClick ? "" : "disabled"}>${icon("sliders")} Configure</button>`;
       }
@@ -1310,7 +1267,7 @@
         <div class="lane-main">
           <span class="lane-dot ${lane.available ? "ok" : "bad"}"></span>
           <div class="lane-copy">
-            <div class="lane-name">${esc(lane.label || laneShort(id))}${isActive ? ' <span class="badge badge-dim">selected</span>' : ""}</div>
+            <div class="lane-name">${esc(lane.label || laneShort(id))}</div>
             <div class="lane-detail">${esc(detail)}</div>
           </div>
         </div>
@@ -1321,9 +1278,8 @@
     panel.innerHTML = `
       <div class="panel-head">
         <div class="panel-head-copy">
-          <div class="eyebrow">Traffic path</div>
           <h2 class="panel-title">Egress route</h2>
-          <div class="panel-sub">OpenCode → CouchHop local proxy → selected egress lane → internet.</div>
+          <div class="panel-sub">OpenCode → CouchHop local proxy → selected lane → internet.</div>
         </div>
         <div class="panel-actions">
           <span class="badge ${data.proxy.running ? "badge-resolved" : "badge-blocked"}">${data.proxy.running ? "Proxy up" : "Proxy down"}</span>
@@ -1362,17 +1318,21 @@
     const proxy = data.proxy || {};
     const egress = data.egress || {};
     const warp = egress.warp || {};
+    const warpInstall = egress.warp_install || {};
+    const warpBusy = Boolean(warpInstall.busy);
     const tor = egress.tor || {};
     const canClick = state.connected && !data.busy;
     const rowList = [];
 
     const warpTone = warp.available ? "ok" : warp.installed ? (warp.connected ? "warn" : "bad") : "bad";
+    const warpMissingText = warpBusy ? "Installing Cloudflare WARP…" : "Not installed";
+    const warpAction = warp.installed ? "Repair WARP" : (warpBusy ? "Installing…" : "Install WARP");
     rowList.push(diagRow(
       "Cloudflare WARP",
       warpTone,
-      esc(warp.installed ? (warp.detail || warp.status_text || "Installed") : "Not installed"),
+      esc(warp.installed ? (warp.detail || warp.status_text || "Installed") : warpMissingText),
       warp.path || "",
-      `<button class="btn btn-ghost btn-sm" type="button" data-action="warp-repair" ${(!warp.installed || !canClick) ? "disabled" : ""}>${icon("wrench")} Repair WARP</button>`,
+      `<button class="btn btn-ghost btn-sm" type="button" data-action="warp-repair" ${(!canClick || warpBusy) ? "disabled" : ""}>${icon("wrench")} ${warpAction}</button>`,
     ));
 
     const torTone = tor.available ? "ok" : tor.installed ? "warn" : "bad";
@@ -1418,7 +1378,7 @@
       deskTone,
       esc(deskParts.join(" · ")),
       "",
-      `<button class="btn btn-ghost btn-sm" type="button" data-action="settings">${icon("sliders")} Background settings</button>`,
+      "",
     ));
 
     let wireTone = "info";
@@ -1487,7 +1447,6 @@
     panel.innerHTML = `
       <div class="panel-head">
         <div class="panel-head-copy">
-          <div class="eyebrow">System</div>
           <h2 class="panel-title">Diagnostics</h2>
           <div class="panel-sub">Live checks for WARP, OpenCode, desktop startup, local proxy, and safe config backups.</div>
         </div>
@@ -2465,11 +2424,9 @@
     const hero = $("#overview-hero");
     const heroBody = $("#overview-hero-body");
     if (hero && heroBody) {
-      const iconName = tone === "bad" ? "alert" : tone === "warn" ? "alert" : "power";
       hero.className = `overview-hero ov-hero-${tone}`;
       heroBody.innerHTML = `
         <div class="ov-hero-main">
-          <div class="ov-hero-icon">${icon(iconName)}</div>
           <div class="ov-hero-copy">
             <div class="ov-kicker">${esc(kicker)}</div>
             <h1 class="ov-hero-title">${esc(title)}</h1>
@@ -2511,7 +2468,6 @@
     panel.innerHTML = `
       <div class="panel-head">
         <div class="panel-head-copy">
-          <div class="eyebrow">Connection</div>
           <h2 class="panel-title">${auth ? "Session token expired" : "CouchHop is not reachable"}</h2>
           <div class="panel-sub">${auth ? "Reload the page from the current CouchHop tab or URL." : "The local control server did not answer. Retrying every few seconds."}</div>
         </div>
@@ -2526,8 +2482,8 @@
 
   function renderShutdown() {
     state.connected = false;
-    setPill($("#pill-protection"), "bad", "STOPPED");
-    setPill($("#pill-wiring"), "dim", "OFFLINE");
+    setPill($("#pill-protection"), "bad", "Stopped");
+    setPill($("#pill-wiring"), "dim", "Offline");
     document.querySelectorAll(".app-shell button").forEach((btn) => { btn.disabled = true; });
     renderOverviewNotice({
       tone: "idle",
@@ -2541,11 +2497,10 @@
     panel.innerHTML = `
       <div class="panel-head">
         <div class="panel-head-copy">
-          <div class="eyebrow">Session</div>
           <h2 class="panel-title">CouchHop stopped</h2>
           <div class="panel-sub">The local proxy, watcher, and guard are off.</div>
         </div>
-        <div class="panel-actions"><span class="pill pill-dim"><span class="dot"></span><span class="pill-text">OFFLINE</span></span></div>
+        <div class="panel-actions"><span class="pill pill-dim"><span class="dot"></span><span class="pill-text">Offline</span></span></div>
       </div>
       <div class="empty-state">
         ${icon("power")}

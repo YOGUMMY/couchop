@@ -76,6 +76,12 @@ class Paths:
     def web_dir(self) -> Path:
         return Path(__file__).resolve().parent / "web"
 
+    def warp_cache_dir(self) -> Path:
+        return self.data_dir() / "cache" / "warp"
+
+    def warp_install_state_file(self) -> Path:
+        return self.data_dir() / "warp-install.json"
+
     # --------------------------------------------------------------- opencode
     def service_json(self) -> Path:
         override = _env_path("COUCHHOP_SERVICE_JSON")

@@ -336,6 +336,88 @@ class EgressTests(TempEnvTestCase):
         self.assertIn(["mode", "proxy"], state["calls"])
         self.assertNotIn(["connect"], state["calls"])
 
+    def _prepare_warp_harness(self, *, reg_show, reg_new=(0, "Success", "")):
+        fake_bin = self.tmp / "warp-cli.exe"
+        fake_bin.write_bytes(b"fake")
+        self.app.paths.warp_cli = lambda: fake_bin  # type: ignore[method-assign]
+        self.app.settings.update({"warp_proxy_port": 40000})
+        self.egress.invalidate()
+        state = {"calls": [], "mode": "proxy", "port": 40000, "connected": True}
+
+        def fake_run(bin_path, args, timeout=12.0):
+            args = list(args)
+            state["calls"].append(args)
+            if args == ["registration", "show"]:
+                return reg_show
+            if args == ["--accept-tos", "registration", "new"]:
+                return reg_new
+            if args == ["status"]:
+                return 0, ("Status update: Connected" if state["connected"] else "Status update: Disconnected"), ""
+            if args == ["settings"]:
+                if state["mode"] == "proxy":
+                    return 0, f"Mode: WarpProxy on port {state['port']}", ""
+                return 0, "Mode: Warp with MASQUE", ""
+            if args == ["connect"]:
+                state["connected"] = True
+                return 0, "Success", ""
+            if args[:2] == ["proxy", "port"]:
+                state["port"] = int(args[2])
+                return 0, "Success", ""
+            if args == ["mode", "proxy"]:
+                state["mode"] = "proxy"
+                return 0, "Success", ""
+            return 0, "", ""
+
+        def fake_port_open(host, port, timeout=0.6):
+            return state["connected"] and state["mode"] == "proxy" and int(port) == state["port"]
+
+        return state, fake_run, fake_port_open
+
+    def _run_prepare(self, fake_run, fake_port_open):
+        with mock.patch.object(egress_mod, "run_warp", side_effect=fake_run), mock.patch.object(
+            egress_mod, "port_open", side_effect=fake_port_open
+        ), mock.patch.object(egress_mod.time, "sleep", return_value=None):
+            return self.egress.prepare_warp()
+
+    def test_prepare_warp_registers_unregistered_client(self) -> None:
+        state, fake_run, fake_port_open = self._prepare_warp_harness(
+            reg_show=(1, "", "Error: registration missing"), reg_new=(0, "Success", "")
+        )
+        ok, detail = self._run_prepare(fake_run, fake_port_open)
+        self.assertTrue(ok)
+        self.assertIn("WarpProxy on :40000", detail)
+        self.assertIn(["registration", "show"], state["calls"])
+        self.assertIn(["--accept-tos", "registration", "new"], state["calls"])
+        self.assertNotIn(["mode", "proxy"], state["calls"])
+        self.assertTrue(any("Registering Cloudflare WARP client" in e["message"] for e in self.app.events.recent(50)))
+
+    def test_prepare_warp_skips_registration_when_already_registered(self) -> None:
+        state, fake_run, fake_port_open = self._prepare_warp_harness(reg_show=(0, "Registration: abc", ""))
+        ok, detail = self._run_prepare(fake_run, fake_port_open)
+        self.assertTrue(ok)
+        self.assertIn(["registration", "show"], state["calls"])
+        self.assertNotIn(["--accept-tos", "registration", "new"], state["calls"])
+        self.assertFalse(any("Registering Cloudflare WARP client" in e["message"] for e in self.app.events.recent(50)))
+
+    def test_prepare_warp_continues_when_registration_fails(self) -> None:
+        state, fake_run, fake_port_open = self._prepare_warp_harness(
+            reg_show=(1, "", "Error: no registration"),
+            reg_new=(1, "", "Error: registration failed\nError: upstream 429"),
+        )
+        ok, detail = self._run_prepare(fake_run, fake_port_open)
+        self.assertTrue(ok)
+        self.assertIn("WarpProxy on :40000", detail)
+        self.assertIn(["--accept-tos", "registration", "new"], state["calls"])
+        messages = [e["message"] for e in self.app.events.recent(50)]
+        self.assertTrue(any("Could not register WARP: Error: upstream 429" in msg for msg in messages))
+
+    def test_ensure_lane_ready_dispatches_to_prepare_warp(self) -> None:
+        self.egress.prepare_warp = mock.Mock(return_value=(True, "ready"))  # type: ignore[method-assign]
+        ok, detail = self.egress.ensure_lane_ready("warp")
+        self.assertTrue(ok)
+        self.assertEqual(detail, "ready")
+        self.egress.prepare_warp.assert_called_once_with()
+
     def test_tor_newnym_success_and_failure(self) -> None:
         port = free_port()
         self.app.settings.update({"tor_control_port": port})

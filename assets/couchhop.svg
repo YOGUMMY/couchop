@@ -1,34 +1,28 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#30234c"/>
-      <stop offset="0.52" stop-color="#1d1530"/>
-      <stop offset="1" stop-color="#110d19"/>
+      <stop offset="0" stop-color="#2b2824"/>
+      <stop offset="0.55" stop-color="#1b1a18"/>
+      <stop offset="1" stop-color="#141312"/>
     </linearGradient>
-    <radialGradient id="halo" cx="0.24" cy="0.14" r="0.82">
-      <stop offset="0" stop-color="#9b74ff" stop-opacity="0.32"/>
-      <stop offset="0.52" stop-color="#9b74ff" stop-opacity="0.07"/>
-      <stop offset="1" stop-color="#9b74ff" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="violet" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#d6c1ff"/>
-      <stop offset="0.5" stop-color="#9b70ff"/>
-      <stop offset="1" stop-color="#6b43d6"/>
+    <linearGradient id="copper" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f0bc82"/>
+      <stop offset="0.5" stop-color="#e2a05c"/>
+      <stop offset="1" stop-color="#b97a3c"/>
     </linearGradient>
     <filter id="mark-shadow" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
-      <feDropShadow dx="0" dy="20" stdDeviation="26" flood-color="#7c56ff" flood-opacity="0.38"/>
+      <feDropShadow dx="0" dy="20" stdDeviation="24" flood-color="#000000" flood-opacity="0.38"/>
     </filter>
   </defs>
   <rect x="24" y="24" width="976" height="976" rx="220" fill="url(#bg)"/>
-  <rect x="24" y="24" width="976" height="976" rx="220" fill="url(#halo)"/>
-  <rect x="30" y="30" width="964" height="964" rx="214" fill="none" stroke="#e6dcff" stroke-opacity="0.12" stroke-width="10"/>
+  <rect x="30" y="30" width="964" height="964" rx="214" fill="none" stroke="#f2ede4" stroke-opacity="0.10" stroke-width="10"/>
   <g filter="url(#mark-shadow)">
     <g transform="translate(512 512) scale(19) translate(-22 -22)">
-      <path d="M4 4h28l8 8v28H12l-8-8z" fill="url(#violet)"/>
-      <path d="M12 27v-6.5a2.5 2.5 0 0 1 5 0V22h10v-1.5a2.5 2.5 0 0 1 5 0V27a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 12 27z" fill="#150f22"/>
-      <path d="M17 24.5h10" stroke="#d6c1ff" stroke-width="1.6" stroke-linecap="round"/>
-      <path d="M21 12h11" stroke="#150f22" stroke-width="2.2" stroke-linecap="round"/>
-      <path d="M28.5 8.5 32.5 12l-4 3.5" fill="none" stroke="#150f22" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M4 4h28l8 8v28H12l-8-8z" fill="url(#copper)"/>
+      <path d="M12 27v-6.5a2.5 2.5 0 0 1 5 0V22h10v-1.5a2.5 2.5 0 0 1 5 0V27a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 1 12 27z" fill="#141312"/>
+      <path d="M17 24.5h10" stroke="#f0bc82" stroke-width="1.6" stroke-linecap="round"/>
+      <path d="M21 12h11" stroke="#141312" stroke-width="2.2" stroke-linecap="round"/>
+      <path d="M28.5 8.5 32.5 12l-4 3.5" fill="none" stroke="#141312" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
     </g>
   </g>
 </svg>

@@ -24,7 +24,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "resume_timeout": 60,
     "max_hops_without_success": 3,
     "restore_direct_on_exit": True,
-    "start_on_login": True,
+    "start_on_login": False,
     "run_in_background": True,
     "notifications_enabled": True,
     "ui_port": 42817,

@@ -164,6 +164,72 @@ class WiringTests(TempEnvTestCase):
         self.assertNotIn("hunter2", blob)
         self.assertNotIn("alice", blob)
         self.assertIn("***@proxy.example", status["proxy_url"])
+        self.assertFalse(status["loopback_proxy"])
+        self.assertEqual(status["wired_port"], 0)
+        self.assertFalse(status["stale_couchhop"])
+
+    def test_wiring_status_identifies_stale_loopback_proxy_port(self) -> None:
+        self.write_service(
+            {
+                "env": {
+                    "HTTPS_PROXY": "http://127.0.0.1:49999",
+                    "HTTP_PROXY": "http://127.0.0.1:49999",
+                }
+            }
+        )
+        status = self._client().wiring_status()
+        self.assertTrue(status["loopback_proxy"])
+        self.assertEqual(status["wired_port"], 49999)
+        self.assertTrue(status["stale_couchhop"])
+        self.assertTrue(status["foreign_proxy"])
+        self.assertFalse(status["wired_to_couchhop"])
+
+    def test_wiring_status_marks_active_couchhop_loopback_wiring(self) -> None:
+        client = self._client()
+        port = int(client.settings.get("proxy_port"))
+        self.write_service({"env": {"HTTP_PROXY": f"http://127.0.0.1:{port}", "HTTPS_PROXY": f"http://127.0.0.1:{port}"}})
+        status = client.wiring_status()
+        self.assertTrue(status["loopback_proxy"])
+        self.assertEqual(status["wired_port"], port)
+        self.assertTrue(status["wired_to_couchhop"])
+        self.assertFalse(status["stale_couchhop"])
+        self.assertFalse(status["foreign_proxy"])
+
+        # Scheme-less localhost and IPv6 loopback addresses are recognized too.
+        self.write_service({"env": {"HTTPS_PROXY": f"localhost:{port}"}})
+        status = client.wiring_status()
+        self.assertTrue(status["loopback_proxy"])
+        self.assertEqual(status["wired_port"], port)
+        self.assertTrue(status["wired_to_couchhop"])
+        self.assertFalse(status["stale_couchhop"])
+
+        self.write_service({"env": {"HTTPS_PROXY": f"http://[::1]:{port}"}})
+        status = client.wiring_status()
+        self.assertTrue(status["loopback_proxy"])
+        self.assertEqual(status["wired_port"], port)
+        self.assertFalse(status["wired_to_couchhop"])
+        self.assertTrue(status["stale_couchhop"])
+
+    def test_wiring_status_tolerates_malformed_proxy_urls(self) -> None:
+        self.write_service({"env": {"HTTPS_PROXY": "http://[::1"}})
+        status = self._client().wiring_status()
+        self.assertTrue(status["foreign_proxy"])
+        self.assertFalse(status["loopback_proxy"])
+        self.assertEqual(status["wired_port"], 0)
+        self.assertFalse(status["stale_couchhop"])
+
+        self.write_service({"env": {"HTTPS_PROXY": "http://127.0.0.1:notaport"}})
+        status = self._client().wiring_status()
+        self.assertFalse(status["loopback_proxy"])
+        self.assertEqual(status["wired_port"], 0)
+        self.assertEqual(status["error"], "")
+
+    def test_restart_service_is_disabled_for_isolated_tests(self) -> None:
+        client = self._client()
+        with mock.patch.dict(os.environ, {"COUCHHOP_DISABLE_SERVICE_RESTART": "1"}, clear=False):
+            ok, detail = client.restart_service()
+        self.assertFalse(ok)
+        self.assertEqual(detail, "OpenCode service restart is disabled.")
 
     def test_corrupt_service_json_is_reported_without_overwriting(self) -> None:
         self.service_json.parent.mkdir(parents=True, exist_ok=True)

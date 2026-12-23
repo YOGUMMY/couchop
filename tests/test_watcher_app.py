@@ -5,6 +5,7 @@ import time
 import unittest
 from unittest import mock
 
+from couchhop import app as app_mod
 from couchhop.events import EventBus
 from couchhop.watcher import OpenCodeWatcher
 from tests.support import (
@@ -23,9 +24,13 @@ class RecordingWatcherApp:
         self.paths = paths
         self.events = EventBus(paths.log_file())
         self.calls: list[tuple[str, int | None, dict]] = []
+        self.refused: list[tuple[str, str]] = []
 
     def on_free_limit(self, sid, retry_after_ms=None, **kwargs) -> None:
         self.calls.append((sid, retry_after_ms, dict(kwargs)))
+
+    def on_connection_refused(self, message: str = "", *, source: str = "log") -> None:
+        self.refused.append((str(source), str(message)))
 
 
 class WatcherTests(TempEnvTestCase):
@@ -148,6 +153,86 @@ class WatcherTests(TempEnvTestCase):
         self.assertEqual(len(fake.calls), 2)
         self.assertTrue(fake.calls[1][2]["live"])
         self.assertEqual(fake.calls[1][2]["source"], "db")
+
+    def test_log_poll_reports_econnrefused_variants_without_stealing_free_limit(self) -> None:
+        self.log_path.write_text("old line\n", encoding="utf-8")
+        fake = RecordingWatcherApp(self.paths)
+        watcher = OpenCodeWatcher(fake)
+        watcher._initialize()
+        with open(self.log_path, "a", encoding="utf-8") as fh:
+            fh.write("INFO connecting via loopback: connect ECONNREFUSED 127.0.0.1:42828\n")
+            fh.write("ERROR FetchError: fetch failed Error: connect ECONNREFUSED ::1:42828\n")
+            fh.write("WARN probe failed with WinError 10061 in background\n")
+            fh.write("WARN browser reported net::ERR_CONNECTION_REFUSED\n")
+            fh.write("INFO harmless log line\n")
+            fh.write("ERROR provider.free-limit sessionID=ses_refuse01 retry later\n")
+        watcher._poll_log()
+        self.assertEqual([src for src, _msg in fake.refused], ["log", "log", "log", "log"])
+        self.assertEqual([c[0] for c in fake.calls], ["ses_refuse01"])
+
+    def test_initialize_scans_recent_refused_lines_from_prior_run(self) -> None:
+        now = time.time()
+        recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60))
+        older = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 2 * 3600))
+        self.log_path.write_text(
+            f"ERROR timestamp={older} connect ECONNREFUSED 127.0.0.1:42828\n"
+            f"ERROR timestamp={recent} fetch failed: ECONNREFUSED 127.0.0.1:42828\n"
+            f"WARN timestamp={recent} another ECONNREFUSED line\n",
+            encoding="utf-8",
+        )
+        fake = RecordingWatcherApp(self.paths)
+        watcher = OpenCodeWatcher(fake)
+        watcher._initialize()
+        self.assertEqual(fake.refused, [("log-scan", "")])
+        self.assertEqual(watcher._log_offset, self.log_path.stat().st_size)
+        # Lines present at startup are not re-reported by later polls.
+        watcher._poll_log()
+        self.assertEqual(len(fake.refused), 1)
+
+    def test_scan_ignores_old_or_untimestamped_refused_lines(self) -> None:
+        now = time.time()
+        old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 3 * 3600))
+        self.log_path.write_text(
+            f"ERROR timestamp={old} connect ECONNREFUSED 127.0.0.1:42828\n"
+            "ERROR ECONNREFUSED without timestamp\n"
+            "INFO unrelated line\n",
+            encoding="utf-8",
+        )
+        fake = RecordingWatcherApp(self.paths)
+        watcher = OpenCodeWatcher(fake)
+        watcher._initialize()
+        self.assertEqual(fake.refused, [])
+
+        # A recent timestamped line is enough on its own.
+        recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 30))
+        self.log_path.write_text(f"ERROR timestamp={recent} connect ECONNREFUSED 127.0.0.1:9\n", encoding="utf-8")
+        watcher2 = OpenCodeWatcher(fake)
+        watcher2._initialize()
+        self.assertEqual(fake.refused, [("log-scan", "")])
+
+    def test_initialize_skips_scan_when_log_missing_and_parse_handles_bad_timestamps(self) -> None:
+        self.log_path.unlink(missing_ok=True)
+        fake = RecordingWatcherApp(self.paths)
+        watcher = OpenCodeWatcher(fake)
+        watcher._initialize()
+        self.assertEqual(fake.refused, [])
+        self.assertEqual(watcher._log_offset, 0)
+        self.assertEqual(OpenCodeWatcher._parse_log_timestamp("not-a-date"), 0.0)
+        self.assertGreater(OpenCodeWatcher._parse_log_timestamp("2026-12-23T23:04:11.123Z"), 0.0)
+
+    def test_refused_report_error_is_logged_without_breaking_poll(self) -> None:
+        class BrokenApp(RecordingWatcherApp):
+            def on_connection_refused(self, message: str = "", *, source: str = "log") -> None:
+                raise RuntimeError("scheduler down")
+
+        self.log_path.write_text("old line\n", encoding="utf-8")
+        fake = BrokenApp(self.paths)
+        watcher = OpenCodeWatcher(fake)
+        watcher._initialize()
+        with open(self.log_path, "a", encoding="utf-8") as fh:
+            fh.write("ERROR connect ECONNREFUSED 127.0.0.1:42828\n")
+        watcher._poll_log()
+        self.assertTrue(any("Could not schedule connection auto-repair" in e["message"] for e in fake.events.recent(20)))
 
 
 class AppFreeLimitTests(TempEnvTestCase):
@@ -1046,6 +1131,318 @@ class ContinuationAppTests(TempEnvTestCase):
         for key in ("continuations", "handoff_attempts", "handoffs_failed", "forks"):
             self.assertEqual(snap["stats"][key], 0)
         self.assertEqual(snap["stats"]["probes"], 2)
+
+
+def _wait_until(predicate, timeout: float = 3.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
+
+
+class ConnectionRepairTests(TempEnvTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.app = self.make_app(start_proxy=True)
+        self.wakes: list[bool] = []
+        self.app.guard.wake = lambda: self.wakes.append(True)  # type: ignore[method-assign]
+
+    def _set_protected(self, on: bool) -> None:
+        self.app.state.data["protection"] = bool(on)
+        self.app.state.save()
+
+    def _wire_mocks(self, *, wiring=None, unwire=None, wire=None, lane=None, ip=None) -> dict[str, mock.Mock]:
+        mocks = {
+            "status": mock.Mock(
+                return_value=wiring
+                if wiring is not None
+                else {"wired_to_couchhop": False, "stale_couchhop": False, "loopback_proxy": False}
+            ),
+            "unwire": mock.Mock(return_value=unwire if unwire is not None else {"ok": True, "restarted": True}),
+            "wire": mock.Mock(return_value=wire if wire is not None else {"ok": True, "restarted": True}),
+            "lane": mock.Mock(return_value=lane if lane is not None else (True, "Connected · WarpProxy on :40000")),
+            "check_ip": mock.Mock(
+                return_value=ip
+                if ip is not None
+                else {
+                    "ok": True,
+                    "ip": "203.0.113.7",
+                    "warp": "on",
+                    "loc": "NO",
+                    "colo": "OSL",
+                    "source": "cloudflare-trace",
+                }
+            ),
+        }
+        self.app.opencode.wiring_status = mocks["status"]  # type: ignore[method-assign]
+        self.app.opencode.unwire_direct = mocks["unwire"]  # type: ignore[method-assign]
+        self.app.opencode.wire_to_couchhop = mocks["wire"]  # type: ignore[method-assign]
+        self.app.egress.ensure_lane_ready = mocks["lane"]  # type: ignore[method-assign]
+        self.app.egress.check_ip = mocks["check_ip"]  # type: ignore[method-assign]
+        return mocks
+
+    def test_off_with_stale_loopback_restores_direct_and_records_repair(self) -> None:
+        self._set_protected(False)
+        mocks = self._wire_mocks(
+            wiring={"wired_to_couchhop": False, "stale_couchhop": True, "loopback_proxy": True, "wired_port": 42828}
+        )
+        res = self.app.auto_fix_connection_refused(trigger="log")
+        self.assertTrue(res["ok"])
+        self.assertIn("restored OpenCode to direct", res["message"])
+        mocks["unwire"].assert_called_once_with()
+        mocks["wire"].assert_not_called()
+        mocks["lane"].assert_not_called()
+        self.assertEqual(self.app.state.data["stats"]["connection_repairs"], 1)
+        self.assertEqual(self.app.state.data["stats"]["connection_repairs_ok"], 1)
+        last = self.app.state.data["last_connection_repair"]
+        self.assertTrue(last["ok"])
+        self.assertEqual(last["trigger"], "log")
+        self.assertIn("restored OpenCode to direct", last["message"])
+        self.assertTrue(
+            any(e["kind"] == "fix" and "restored OpenCode to direct" in e["message"] for e in self.app.events.recent(50))
+        )
+
+    def test_off_wired_to_couchhop_unwires_and_warns_when_service_did_not_restart(self) -> None:
+        self._set_protected(False)
+        mocks = self._wire_mocks(
+            wiring={"wired_to_couchhop": True, "stale_couchhop": False, "loopback_proxy": True},
+            unwire={"ok": True, "restarted": False, "restart_detail": "OpenCode service restart is disabled."},
+        )
+        res = self.app.auto_fix_connection_refused()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["warnings"], ["OpenCode service restart is disabled."])
+        self.assertIn("Notes:", res["message"])
+        mocks["unwire"].assert_called_once_with()
+        self.assertTrue(any(e["level"] == "warn" for e in self.app.events.recent(50)))
+
+    def test_off_and_clean_does_nothing(self) -> None:
+        self._set_protected(False)
+        mocks = self._wire_mocks()
+        res = self.app.auto_fix_connection_refused()
+        self.assertTrue(res["ok"])
+        self.assertIn("nothing to repair", res["message"])
+        mocks["unwire"].assert_not_called()
+        self.assertTrue(self.app.state.data["last_connection_repair"]["ok"])
+
+    def test_off_unwire_failure_is_recorded(self) -> None:
+        self._set_protected(False)
+        self._wire_mocks(
+            wiring={"wired_to_couchhop": True},
+            unwire={"ok": False, "message": "service.json is corrupt"},
+        )
+        res = self.app.auto_fix_connection_refused()
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["message"], "service.json is corrupt")
+        stats = self.app.state.data["stats"]
+        self.assertEqual(stats["connection_repairs"], 1)
+        self.assertEqual(stats["connection_repairs_ok"], 0)
+        self.assertFalse(self.app.state.data["last_connection_repair"]["ok"])
+        self.assertTrue(
+            any(e["level"] == "warn" and "could not restore opencode" in e["message"].lower() for e in self.app.events.recent(50))
+        )
+
+    def test_protected_success_readies_lane_rewires_refreshes_and_resets_guard(self) -> None:
+        self._set_protected(True)
+        self.app.state.data["guard"] = {
+            "backoff_until": 999.0,
+            "consecutive_burned": 4,
+            "state": "backoff",
+            "next_action_at": 555.0,
+        }
+        self.app.state.save()
+        mocks = self._wire_mocks(wiring={"wired_to_couchhop": False, "stale_couchhop": False})
+        res = self.app.auto_fix_connection_refused(trigger="ECONNREFUSED")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["warnings"], [])
+        self.assertEqual(res["ip"], "203.0.113.7")
+        self.assertIn("rewired OpenCode to CouchHop", res["message"])
+        self.assertIn("verified the egress IP", res["message"])
+        mocks["lane"].assert_called_once_with("warp")
+        mocks["wire"].assert_called_once_with(self.app.proxy.port)
+        mocks["unwire"].assert_not_called()
+        guard = self.app.state.data["guard"]
+        self.assertEqual(guard["backoff_until"], 0.0)
+        self.assertEqual(guard["consecutive_burned"], 0)
+        self.assertEqual(guard["state"], "watching")
+        self.assertEqual(guard["next_action_at"], 0.0)
+        self.assertEqual(self.wakes, [True])
+        self.assertEqual(self.app.state.data["current_ip"], "203.0.113.7")
+        self.assertEqual(self.app.state.data["stats"]["connection_repairs_ok"], 1)
+
+    def test_protected_lane_failure_aborts_before_rewiring(self) -> None:
+        self._set_protected(True)
+        mocks = self._wire_mocks(lane=(False, "WARP did not connect"))
+        res = self.app.auto_fix_connection_refused()
+        self.assertFalse(res["ok"])
+        self.assertIn("Egress lane is not ready: WARP did not connect", res["message"])
+        mocks["wire"].assert_not_called()
+        mocks["check_ip"].assert_not_called()
+        self.assertEqual(self.wakes, [])
+        stats = self.app.state.data["stats"]
+        self.assertEqual(stats["connection_repairs"], 1)
+        self.assertEqual(stats["connection_repairs_ok"], 0)
+
+    def test_protected_rewire_failure_is_recorded(self) -> None:
+        self._set_protected(True)
+        self._wire_mocks(wire={"ok": False, "message": "service restart failed"})
+        res = self.app.auto_fix_connection_refused()
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["message"], "service restart failed")
+        self.assertEqual(self.wakes, [])
+        self.assertEqual(self.app.state.data["stats"]["connection_repairs_ok"], 0)
+        self.assertFalse(self.app.state.data["last_connection_repair"]["ok"])
+
+    def test_protected_reports_restart_and_ip_warnings_but_still_records_success(self) -> None:
+        self._set_protected(True)
+        self._wire_mocks(
+            wire={"ok": True, "restarted": False, "restart_detail": "OpenCode service restart is disabled."},
+            ip={"ok": False, "ip": "", "error": "timeout"},
+        )
+        res = self.app.auto_fix_connection_refused()
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["warnings"]), 2)
+        self.assertIn("OpenCode service restart is disabled.", res["warnings"][0])
+        self.assertIn("IP check failed: timeout", res["warnings"][1])
+        self.assertIn("Notes:", res["message"])
+        self.assertEqual(self.app.state.data["stats"]["connection_repairs_ok"], 1)
+        self.assertEqual(self.wakes, [True])
+        self.assertTrue(any(e["level"] == "warn" and e["kind"] == "fix" for e in self.app.events.recent(50)))
+
+    def test_restarts_proxy_when_not_running(self) -> None:
+        app = self.make_app(start_proxy=False)
+        self.assertFalse(app.proxy.running)
+        self.assertFalse(app.state.data.get("protection"))
+        started: list[bool] = []
+        app.proxy.start = lambda: started.append(True)  # type: ignore[method-assign]
+        app.opencode.wiring_status = lambda: {  # type: ignore[method-assign]
+            "wired_to_couchhop": False,
+            "stale_couchhop": False,
+            "loopback_proxy": False,
+        }
+        res = app.auto_fix_connection_refused()
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["message"], "Auto-fix: restarted the local proxy")
+        self.assertEqual(started, [True])
+        self.assertEqual(app.state.data["stats"]["connection_repairs_ok"], 1)
+
+    def test_proxy_start_failure_is_recorded(self) -> None:
+        app = self.make_app(start_proxy=False)
+
+        def boom() -> None:
+            raise OSError("port in use")
+
+        app.proxy.start = boom  # type: ignore[method-assign]
+        app.opencode.wiring_status = lambda: {  # type: ignore[method-assign]
+            "wired_to_couchhop": False,
+            "stale_couchhop": False,
+            "loopback_proxy": False,
+        }
+        res = app.auto_fix_connection_refused()
+        self.assertFalse(res["ok"])
+        self.assertIn("Could not start the local proxy", res["message"])
+        self.assertIn("port in use", res["message"])
+        stats = app.state.data["stats"]
+        self.assertEqual(stats["connection_repairs"], 1)
+        self.assertEqual(stats["connection_repairs_ok"], 0)
+        self.assertTrue(any(e["level"] == "error" and e["kind"] == "fix" for e in app.events.recent(20)))
+
+    def test_on_connection_refused_schedules_background_repair(self) -> None:
+        calls: list[str] = []
+
+        def fake_fix(trigger: str = "ECONNREFUSED"):
+            calls.append(trigger)
+            return {"ok": True, "message": "fixed"}
+
+        self.app.auto_fix_connection_refused = fake_fix  # type: ignore[method-assign]
+        with mock.patch.object(app_mod, "CONNECTION_REPAIR_SETTLE_SECONDS", 0.0), mock.patch.object(
+            app_mod, "CONNECTION_REPAIR_COOLDOWN", 0.0
+        ):
+            self.app.on_connection_refused("connect ECONNREFUSED", source="log")
+            self.assertTrue(_wait_until(lambda: len(calls) == 1))
+            self.assertTrue(
+                _wait_until(
+                    lambda: self.app._conn_repair_thread is None or not self.app._conn_repair_thread.is_alive()
+                )
+            )
+            self.app.on_connection_refused("connect ECONNREFUSED", source="log-scan")
+            self.assertTrue(_wait_until(lambda: len(calls) == 2))
+            self.assertTrue(
+                _wait_until(
+                    lambda: self.app._conn_repair_thread is None or not self.app._conn_repair_thread.is_alive()
+                )
+            )
+        self.assertEqual(calls, ["log", "log-scan"])
+        self.assertEqual(self.app.state.data["stats"]["connection_refused"], 2)
+        self.assertTrue(any("ECONNREFUSED" in e["message"] for e in self.app.events.recent(50)))
+
+    def test_connection_repair_worker_waits_out_cooldown(self) -> None:
+        self.app.state.data["last_connection_repair"] = {
+            "at": time.time(),
+            "ok": True,
+            "message": "recent",
+            "trigger": "log",
+        }
+        self.app.state.save()
+        auto = mock.Mock(return_value={"ok": True, "message": "fixed"})
+        self.app.auto_fix_connection_refused = auto  # type: ignore[method-assign]
+        waits: list[float | None] = []
+
+        def fake_wait(timeout=None):
+            waits.append(timeout)
+            return len(waits) >= 4
+
+        self.app.wait_for_shutdown = fake_wait  # type: ignore[method-assign]
+        with mock.patch.object(app_mod, "CONNECTION_REPAIR_SETTLE_SECONDS", 0.0), mock.patch.object(
+            app_mod, "CONNECTION_REPAIR_COOLDOWN", 30.0
+        ):
+            self.app.on_connection_refused("refused", source="log")
+            self.assertTrue(_wait_until(lambda: len(waits) >= 4))
+            self.assertTrue(
+                _wait_until(
+                    lambda: self.app._conn_repair_thread is None or not self.app._conn_repair_thread.is_alive()
+                )
+            )
+        auto.assert_not_called()
+        delay = waits[3] or 0.0
+        self.assertGreaterEqual(delay, 25.0)
+        self.assertLessEqual(delay, 30.0)
+
+    def test_snapshot_exposes_connection_repair_defaults(self) -> None:
+        self.app.egress.status = lambda force=False: {  # type: ignore[method-assign]
+            "active": "warp",
+            "label": "Cloudflare WARP",
+            "lanes": {},
+            "warp": {},
+            "tor": {},
+            "custom": {},
+        }
+        self.app.opencode.info = lambda force=False: {}  # type: ignore[method-assign]
+        self.app.opencode.wiring_status = lambda: {  # type: ignore[method-assign]
+            "wired_to_couchhop": True,
+            "foreign_proxy": False,
+            "exists": True,
+            "backups": {"count": 0},
+        }
+        self.app.proxy.stats = lambda: {  # type: ignore[method-assign]
+            "running": True,
+            "port": self.app.proxy.port,
+            "total": 0,
+            "errors": 0,
+        }
+        self.app.state.data["stats"] = {}
+        self.app.state.data["last_connection_repair"] = {
+            "at": 1234.0,
+            "ok": True,
+            "message": "Auto-fix: rewired OpenCode to CouchHop",
+            "trigger": "log",
+        }
+        snap = self.app.snapshot()
+        for key in ("connection_refused", "connection_repairs", "connection_repairs_ok"):
+            self.assertEqual(snap["stats"][key], 0)
+        self.assertEqual(snap["last_connection_repair"]["trigger"], "log")
+        self.assertTrue(snap["last_connection_repair"]["ok"])
 
 
 if __name__ == "__main__":

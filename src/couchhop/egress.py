@@ -130,6 +130,13 @@ class EgressManager:
         if not warp_bin:
             return False, "warp-cli was not found. Install Cloudflare WARP first."
         port = int(self.settings.get("warp_proxy_port", 40000))
+        rc_reg, reg_out, reg_err = run_warp(warp_bin, ["registration", "show"], timeout=8.0)
+        if rc_reg != 0:
+            self.events.emit("info", "warp", "Registering Cloudflare WARP client…")
+            rc_new, new_out, new_err = run_warp(warp_bin, ["--accept-tos", "registration", "new"], timeout=25.0)
+            if rc_new != 0:
+                detail = (new_err or new_out or reg_err or reg_out or "registration failed").strip().splitlines()[-1][:200]
+                self.events.emit("warn", "warp", f"Could not register WARP: {detail}")
         st = self.warp_status(force=True)
 
         if st["mode"] != "proxy" or int(st["proxy_port"]) != port:

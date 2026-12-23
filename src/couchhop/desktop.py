@@ -31,7 +31,7 @@ WINDOW_WIDTH = 1320
 WINDOW_HEIGHT = 900
 MIN_WIDTH = 1020
 MIN_HEIGHT = 680
-BACKGROUND = "#110d19"
+BACKGROUND = "#141312"
 
 
 def app_icon() -> Path | None:
@@ -164,6 +164,8 @@ class DesktopController:
         self._quitting = False
         self._reopen_requested = False
         self._reopen_settings = False
+        self._tray_launch = False
+        self._show_event = threading.Event()
         self._url = ""
         self._browser_launcher: Callable[[str], Any] | None = None
 
@@ -365,13 +367,32 @@ class DesktopController:
                 pass
 
     # ------------------------------------------------------------------ showing
+    def enable_tray_launch(self) -> None:
+        """Allow tray Open/Settings to request the first window while hidden."""
+        with self._lock:
+            self._tray_launch = True
+
+    def wait_for_show(self, timeout: float | None = None) -> bool:
+        return self._show_event.wait(timeout)
+
+    def consume_show_request(self) -> bool:
+        with self._lock:
+            requested = self._show_event.is_set()
+            self._show_event.clear()
+            self._tray_launch = False
+            return requested
+
     def show(self) -> None:
         with self._lock:
             mode = self.mode
             window = self._window
             visible = bool(self._window_alive and self._window_visible and not self._hidden)
             quitting = self._quitting
+            lazy = self._tray_launch and window is None and mode in ("webview", "browser")
         if quitting:
+            return
+        if lazy:
+            self._show_event.set()
             return
         if mode == "browser":
             if visible:
@@ -408,7 +429,14 @@ class DesktopController:
             quitting = self._quitting
             url = self._url
             launcher = self._browser_launcher
+            lazy = self._tray_launch and window is None and mode in ("webview", "browser")
         if quitting:
+            return
+        if lazy:
+            with self._lock:
+                self._reopen_requested = True
+                self._reopen_settings = True
+                self._show_event.set()
             return
         if mode == "browser":
             with self._lock:

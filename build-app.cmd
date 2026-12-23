@@ -28,21 +28,14 @@ if errorlevel 1 (
 )
 
 echo Building CouchHop.exe desktop app...
-%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name CouchHop --icon "assets\couchhop.ico" --version-file "version_info.txt" --paths src --add-data "assets\couchhop.ico;assets" --add-data "src\couchhop\web;couchhop\web" --collect-all webview launch.pyw
+%PY% -m PyInstaller --noconfirm --clean --onedir --windowed --name CouchHop --icon "assets\couchhop.ico" --version-file "version_info.txt" --paths src --add-data "assets\couchhop.ico;assets" --add-data "src\couchhop\web;couchhop\web" --collect-all webview launch.pyw
 if errorlevel 1 (
   echo Build failed.
   pause
   exit /b 1
 )
 
-copy /y "dist\CouchHop.exe" "CouchHop.exe" >nul
-if errorlevel 1 (
-  echo Built dist\CouchHop.exe, but could not copy it to the project folder ^(is CouchHop.exe running?^).
-  pause
-  exit /b 1
-)
-
 echo.
-echo Built %CD%\CouchHop.exe
-echo Double-click CouchHop.exe to open the desktop app.
+echo Built %CD%\dist\CouchHop\CouchHop.exe
+echo Run CouchHop.exe from the dist\CouchHop folder.
 exit /b 0

@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -302,6 +303,9 @@ class OpenCodeClient:
             "path": str(path),
             "wired_to_couchhop": False,
             "foreign_proxy": False,
+            "loopback_proxy": False,
+            "wired_port": 0,
+            "stale_couchhop": False,
             "proxy_url": "",
             "env_keys": [],
             "error": "",
@@ -322,6 +326,16 @@ class OpenCodeClient:
             couch_markers = (f"127.0.0.1:{proxy_port}", f"localhost:{proxy_port}")
             out["wired_to_couchhop"] = any(marker in v for v in proxy_values.values() for marker in couch_markers)
             out["foreign_proxy"] = not out["wired_to_couchhop"]
+            try:
+                parsed = urllib.parse.urlsplit(first if "://" in first else f"http://{first}")
+                host = (parsed.hostname or "").lower()
+                port_num = int(parsed.port or 0)
+            except ValueError:
+                host, port_num = "", 0
+            loopback = host in ("127.0.0.1", "localhost", "::1")
+            out["loopback_proxy"] = loopback
+            out["wired_port"] = port_num if loopback else 0
+            out["stale_couchhop"] = bool(loopback and not out["wired_to_couchhop"])
         return out
 
     def _backup_summary(self) -> dict[str, Any]:
@@ -370,6 +384,8 @@ class OpenCodeClient:
         atomic_write_json(self.paths.service_json(), cfg, mode=0o600)
 
     def restart_service(self) -> tuple[bool, str]:
+        if os.environ.get("COUCHHOP_DISABLE_SERVICE_RESTART", "").strip().lower() in ("1", "true", "yes", "on"):
+            return False, "OpenCode service restart is disabled."
         cli = self.cli_path()
         if not cli:
             return False, "OpenCode CLI not found"

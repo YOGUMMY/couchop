@@ -8,7 +8,7 @@ import socket
 import sys
 import urllib.request
 
-from . import __version__, startup
+from . import __version__
 from .app import CouchHopApp
 from .desktop import DesktopController, app_icon, backend_monitor, run_desktop_window
 from .paths import Paths
@@ -150,17 +150,6 @@ def main(argv: list[str] | None = None) -> int:
                 pass
         return 1
 
-    if not args.headless and args.home is None:
-        try:
-            ok, msg = startup.sync(
-                bool(app.settings.get("start_on_login", True)),
-                registry=app.startup_registry,
-            )
-            if not ok:
-                app.events.emit("warn", "app", f"Startup launch could not be updated. {msg}".strip())
-        except Exception:
-            app.events.emit("warn", "app", f"Startup launch could not be updated. {startup.UPDATE_FAILED}")
-
     hidden = bool(
         args.background
         and not args.headless
@@ -191,14 +180,27 @@ def main(argv: list[str] | None = None) -> int:
             app.request_shutdown()
     else:
         try:
-            run_desktop_window(
-                url,
-                stop_check=lambda: app.wait_for_shutdown(0),
-                icon=app_icon(),
-                profile_dir=paths.data_dir() / "window-profile",
-                hidden=hidden,
-                controller=controller,
-            )
+            if hidden and controller is not None and controller.tray_alive:
+                # Background starts stay tray-only: no WebView2/browser process is
+                # spawned until the user actually opens the window.
+                controller.enable_tray_launch()
+                while not app.wait_for_shutdown(0.25):
+                    if controller.wait_for_show(0):
+                        controller.consume_show_request()
+                        suffix = controller.consume_reopen() or ""
+                        if suffix:
+                            url += suffix
+                        hidden = False
+                        break
+            if not app.wait_for_shutdown(0):
+                run_desktop_window(
+                    url,
+                    stop_check=lambda: app.wait_for_shutdown(0),
+                    icon=app_icon(),
+                    profile_dir=paths.data_dir() / "window-profile",
+                    hidden=hidden,
+                    controller=controller,
+                )
         except Exception as exc:
             _say(f"CouchHop window could not open: {exc}", err=True)
             rc = 1

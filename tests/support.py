@@ -176,6 +176,8 @@ class TempEnvTestCase(unittest.TestCase):
             "COUCHHOP_SERVICE_JSON": str(self.service_json),
             "COUCHHOP_OPENCODE_DB": str(self.db_path),
             "COUCHHOP_OPENCODE_LOG": str(self.log_path),
+            "COUCHHOP_SKIP_WARP_INSTALL": "1",
+            "COUCHHOP_DISABLE_SERVICE_RESTART": "1",
         }
         patcher = mock.patch.dict(os.environ, env, clear=False)
         patcher.start()

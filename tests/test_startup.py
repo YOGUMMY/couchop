@@ -263,18 +263,26 @@ class SyncAndStatusTests(unittest.TestCase):
 
 
 class SettingsSyncTests(TempEnvTestCase):
-    def test_new_settings_default_on(self) -> None:
+    def test_new_settings_defaults(self) -> None:
         app = self.make_app()
         settings = app.settings.all()
-        self.assertIs(settings["start_on_login"], True)
+        self.assertIs(settings["start_on_login"], False)
         self.assertIs(settings["run_in_background"], True)
         self.assertIs(settings["notifications_enabled"], True)
 
     def test_update_settings_syncs_startup_entry_both_ways(self) -> None:
-        reg = FakeStartupRegistry(value="old --background")
+        reg = FakeStartupRegistry()
         app = self.make_app(startup_registry=reg)
         reg.calls.clear()
 
+        res = app.update_settings({"start_on_login": True})
+        self.assertTrue(res["ok"])
+        self.assertIs(res["settings"]["start_on_login"], True)
+        self.assertIs(app.settings.get("start_on_login"), True)
+        self.assertIn("--background", reg.value)
+        self.assertEqual([c[0] for c in reg.calls], ["write"])
+
+        reg.calls.clear()
         res = app.update_settings({"start_on_login": False})
         self.assertTrue(res["ok"])
         self.assertIs(res["settings"]["start_on_login"], False)
@@ -282,18 +290,11 @@ class SettingsSyncTests(TempEnvTestCase):
         self.assertEqual(reg.value, "")
         self.assertEqual([c[0] for c in reg.calls], ["delete"])
 
-        reg.calls.clear()
-        res = app.update_settings({"start_on_login": True})
-        self.assertTrue(res["ok"])
-        self.assertIs(app.settings.get("start_on_login"), True)
-        self.assertIn("--background", reg.value)
-        self.assertEqual([c[0] for c in reg.calls], ["write"])
-
     def test_update_settings_skips_sync_when_unchanged(self) -> None:
         reg = FakeStartupRegistry()
         app = self.make_app(startup_registry=reg)
         reg.calls.clear()
-        res = app.update_settings({"start_on_login": True, "run_in_background": False})
+        res = app.update_settings({"start_on_login": False, "run_in_background": False})
         self.assertTrue(res["ok"])
         self.assertEqual(reg.calls, [])
         self.assertIs(app.settings.get("run_in_background"), False)
@@ -303,14 +304,14 @@ class SettingsSyncTests(TempEnvTestCase):
         app = self.make_app(startup_registry=reg)
         original = app.settings.all()
 
-        res = app.update_settings({"start_on_login": False})
+        res = app.update_settings({"start_on_login": True})
         self.assertFalse(res["ok"])
         self.assertIn("startup", res["message"].lower())
-        self.assertIs(app.settings.get("start_on_login"), True)
-        self.assertEqual(res["settings"]["start_on_login"], True)
-        self.assertEqual(original["start_on_login"], True)
-        # Tried to delete, then tried to restore the entry; setting stays on.
-        self.assertEqual([c[0] for c in reg.calls], ["delete", "write"])
+        self.assertIs(app.settings.get("start_on_login"), False)
+        self.assertEqual(res["settings"]["start_on_login"], False)
+        self.assertEqual(original["start_on_login"], False)
+        # Tried to write, then tried to restore the absent entry; setting stays off.
+        self.assertEqual([c[0] for c in reg.calls], ["write", "delete"])
 
     def test_snapshot_exposes_desktop_and_startup_status(self) -> None:
         reg = FakeStartupRegistry(value='C:\\CouchHop\\CouchHop.exe --background')
@@ -318,13 +319,18 @@ class SettingsSyncTests(TempEnvTestCase):
         snap = app.snapshot()
         self.assertEqual(
             snap["app"]["startup"],
-            {"supported": True, "registered": True, "enabled": True},
+            {"supported": True, "registered": True, "enabled": False},
         )
         self.assertEqual(
             snap["app"]["desktop"],
             {"mode": "headless", "tray": False, "window": False, "background": False, "quitting": False},
         )
         self.assertIn("notifications", snap)
+        self.assertTrue(app.update_settings({"start_on_login": True})["ok"])
+        self.assertEqual(
+            app.snapshot()["app"]["startup"],
+            {"supported": True, "registered": True, "enabled": True},
+        )
 
         reg2 = FakeStartupRegistry(supported=False)
         app2 = self.make_app(startup_registry=reg2)
@@ -343,7 +349,7 @@ class SettingsSyncTests(TempEnvTestCase):
         app = self.make_app(startup_registry=Boom())
         self.assertEqual(
             app.snapshot()["app"]["startup"],
-            {"supported": True, "registered": False, "enabled": True},
+            {"supported": True, "registered": False, "enabled": False},
         )
 
 

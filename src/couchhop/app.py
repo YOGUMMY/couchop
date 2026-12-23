@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Any
 
-from . import __version__, startup
+from . import __version__, startup, warp_install
 from .egress import EgressManager, LANE_LABELS
 from .events import EventBus
 from .guard import Guard
@@ -31,6 +31,9 @@ from .watcher import OpenCodeWatcher
 EXTERNAL_LINKS: dict[str, tuple[str, str]] = {
     "github": ("https://github.com/YOGUMMY", "Opened github.com/YOGUMMY."),
 }
+
+CONNECTION_REPAIR_COOLDOWN = 30.0
+CONNECTION_REPAIR_SETTLE_SECONDS = 0.6
 
 
 def _open_external(target: str) -> None:
@@ -67,6 +70,12 @@ class CouchHopApp:
         self.state = StateStore(self.paths.state_file())
         self.state_lock = threading.RLock()
         self.action_lock = threading.Lock()
+        self._warp_install_lock = threading.Lock()
+        self._warp_install_busy = False
+        self._warp_auto_thread: threading.Thread | None = None
+        self._conn_repair_lock = threading.Lock()
+        self._conn_repair_pending = False
+        self._conn_repair_thread: threading.Thread | None = None
         self.egress = EgressManager(self)
         self.opencode = OpenCodeClient(self)
         self.proxy = LocalProxy("127.0.0.1", int(self.settings.get("proxy_port", 42828)), self._upstream_provider, self.events)
@@ -142,6 +151,13 @@ class CouchHopApp:
                 self.events.emit("warn", "app", "OpenCode is not wired to CouchHop yet. Press Fix everything.")
             self.guard.wake()
         threading.Thread(target=self._startup_refresh, name="couchhop-startup", daemon=True).start()
+        try:
+            self._warp_auto_thread = threading.Thread(
+                target=self._warp_auto_worker, name="couchhop-warp-auto", daemon=True
+            )
+            self._warp_auto_thread.start()
+        except Exception:
+            self._warp_auto_thread = None
 
     def _startup_refresh(self) -> None:
         if not self.proxy.running:
@@ -153,6 +169,257 @@ class CouchHopApp:
                 self._emit_throttled("warn", "app", f"Startup IP check failed: {exc}")
             finally:
                 self.action_lock.release()
+
+    # ------------------------------------------------------------------ ECONNREFUSED auto-repair
+    def on_connection_refused(self, message: str = "", *, source: str = "log") -> None:
+        """OpenCode hit ECONNREFUSED; schedule a bounded automatic repair."""
+        with self.state_lock:
+            stats = self.state.data.setdefault("stats", {})
+            stats["connection_refused"] = int(stats.get("connection_refused") or 0) + 1
+            self.state.save()
+        self._emit_throttled(
+            "warn",
+            "fix",
+            "OpenCode reported ECONNREFUSED; CouchHop is repairing the proxy, egress, and wiring automatically.",
+            20.0,
+        )
+        self._schedule_connection_repair(source)
+
+    def _schedule_connection_repair(self, source: str = "log") -> None:
+        if self.wait_for_shutdown(0):
+            return
+        with self._conn_repair_lock:
+            self._conn_repair_pending = True
+            if self._conn_repair_thread is not None and self._conn_repair_thread.is_alive():
+                return
+            self._conn_repair_thread = threading.Thread(
+                target=self._connection_repair_worker,
+                args=(source,),
+                name="couchhop-connection-repair",
+                daemon=True,
+            )
+            self._conn_repair_thread.start()
+
+    def _connection_repair_worker(self, source: str = "log") -> None:
+        while not self.wait_for_shutdown(0):
+            with self._conn_repair_lock:
+                if not self._conn_repair_pending:
+                    self._conn_repair_thread = None
+                    return
+                self._conn_repair_pending = False
+            if self.wait_for_shutdown(CONNECTION_REPAIR_SETTLE_SECONDS):
+                return
+            with self.state_lock:
+                last = float((self.state.data.get("last_connection_repair") or {}).get("at") or 0.0)
+            delay = CONNECTION_REPAIR_COOLDOWN - (time.time() - last)
+            if delay > 0 and self.wait_for_shutdown(delay):
+                return
+            try:
+                res = self.auto_fix_connection_refused(trigger=source)
+            except Exception as exc:
+                msg = f"Automatic connection repair failed: {type(exc).__name__}: {exc}"
+                self._record_connection_repair(False, msg, source)
+                self._emit_throttled("error", "fix", msg, 15.0)
+                continue
+            if not res.get("ok"):
+                self._emit_throttled(
+                    "warn", "fix", f"Automatic connection repair is still needed: {res.get('message')}", 15.0
+                )
+
+    def _record_connection_repair(self, ok: bool, message: str, trigger: str) -> None:
+        with self.state_lock:
+            st = self.state.data
+            stats = st.setdefault("stats", {})
+            stats["connection_repairs"] = int(stats.get("connection_repairs") or 0) + 1
+            stats["connection_repairs_ok"] = int(stats.get("connection_repairs_ok") or 0) + (1 if ok else 0)
+            st["last_connection_repair"] = {
+                "at": time.time(),
+                "ok": bool(ok),
+                "message": str(message or "")[:400],
+                "trigger": str(trigger or "")[:80],
+            }
+            self.state.save()
+
+    def auto_fix_connection_refused(self, *, trigger: str = "ECONNREFUSED") -> dict[str, Any]:
+        """Recover from OpenCode ECONNREFUSED: restart proxy/lane and rewire OpenCode."""
+        with self.action_lock:
+            actions: list[str] = []
+            warnings: list[str] = []
+            proxy_restarted = False
+            if not self.proxy.running:
+                try:
+                    self.proxy.start()
+                    proxy_restarted = True
+                    actions.append("restarted the local proxy")
+                except OSError as exc:
+                    msg = f"Could not start the local proxy: {exc}"
+                    self._record_connection_repair(False, msg, trigger)
+                    self.events.emit("error", "fix", f"Auto-fix failed: {msg}")
+                    return {"ok": False, "message": msg, "warnings": []}
+            settings = self.settings.all()
+            lane = settings["lane"]
+            with self.state_lock:
+                protected = bool(self.state.data.get("protection"))
+            wiring = self.opencode.wiring_status()
+            stale_wiring = bool(
+                wiring.get("wired_to_couchhop")
+                or wiring.get("stale_couchhop")
+                or wiring.get("loopback_proxy")
+            )
+            if not protected:
+                if stale_wiring:
+                    res = self.opencode.unwire_direct()
+                    if not res.get("ok"):
+                        msg = str(res.get("message") or "Could not restore OpenCode to direct.")
+                        self._record_connection_repair(False, msg, trigger)
+                        self.events.emit("warn", "fix", f"Auto-fix could not restore OpenCode: {msg}")
+                        return {"ok": False, "message": msg, "warnings": []}
+                    actions.append("restored OpenCode to direct")
+                    if not res.get("restarted"):
+                        warnings.append(
+                            str(res.get("restart_detail") or "OpenCode service did not restart; restart it manually if needed.")
+                        )
+                if actions:
+                    msg = "Auto-fix: " + ", ".join(actions)
+                    if warnings:
+                        msg += " Notes: " + "; ".join(warnings)
+                    self._record_connection_repair(True, msg, trigger)
+                    self.events.emit("warn" if warnings else "ok", "fix", msg)
+                    return {"ok": True, "message": msg, "warnings": warnings}
+                msg = "Protection is off and OpenCode is not pointed at CouchHop; nothing to repair."
+                if proxy_restarted:
+                    msg = "Auto-fix: restarted the local proxy; protection is off."
+                self._record_connection_repair(True, msg, trigger)
+                return {"ok": True, "message": msg, "warnings": []}
+
+            ok, detail = self.egress.ensure_lane_ready(lane)
+            if not ok:
+                msg = f"Egress lane is not ready: {detail}"
+                self._record_connection_repair(False, msg, trigger)
+                self.events.emit("error", "fix", f"Auto-fix failed: {msg}")
+                return {"ok": False, "message": msg, "warnings": []}
+            actions.append(f"{LANE_LABELS.get(lane, lane)} ready")
+            # Rewiring is idempotent and restarts OpenCode's service, clearing
+            # refused sockets and picking up the current proxy port again.
+            res = self.opencode.wire_to_couchhop(self.proxy.port)
+            if not res.get("ok"):
+                msg = str(res.get("message") or "Could not wire OpenCode to CouchHop.")
+                self._record_connection_repair(False, msg, trigger)
+                self.events.emit("error", "fix", f"Auto-fix failed: {msg}")
+                return {"ok": False, "message": msg, "warnings": []}
+            actions.append("rewired OpenCode to CouchHop")
+            if not res.get("restarted"):
+                warnings.append(
+                    str(res.get("restart_detail") or "OpenCode service did not restart; restart it manually if needed.")
+                )
+            info = self.refresh_ip(force=True)
+            if info.get("ok"):
+                actions.append("verified the egress IP")
+            else:
+                warnings.append(f"IP check failed: {info.get('error') or 'unknown error'}")
+            with self.state_lock:
+                st = self.state.data
+                guard = st.setdefault("guard", {})
+                guard["backoff_until"] = 0.0
+                guard["consecutive_burned"] = 0
+                guard["state"] = "watching"
+                guard["next_action_at"] = 0.0
+                self.state.save()
+            self.wake_guard()
+            msg = "Auto-fix: " + ", ".join(actions)
+            if warnings:
+                msg += " Notes: " + "; ".join(warnings)
+            self._record_connection_repair(True, msg, trigger)
+            self.events.emit("warn" if warnings else "ok", "fix", msg)
+            return {"ok": True, "message": msg, "warnings": warnings, "ip": info.get("ip", "")}
+
+    # ------------------------------------------------------------------ WARP auto-install
+    def _warp_auto_allowed(self) -> bool:
+        raw = os.environ.get("COUCHHOP_SKIP_WARP_INSTALL", "").strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return False
+        try:
+            return str(self.settings.get("lane", "warp")) == "warp"
+        except Exception:
+            return False
+
+    def _warp_auto_worker(self) -> None:
+        try:
+            if not self._warp_auto_allowed() or self.wait_for_shutdown(0):
+                return
+            if self.paths.warp_cli() is not None:
+                return
+            if not warp_install.auto_install_due(self.paths):
+                return
+            self.auto_install_warp()
+        except Exception:
+            pass
+
+    def auto_install_warp(self) -> dict[str, Any]:
+        """Install WARP once when the WARP lane is selected and warp-cli is missing."""
+        if not self._warp_auto_allowed():
+            return {"ok": True, "skipped": True, "message": "WARP auto-install is not enabled."}
+        try:
+            if self.paths.warp_cli() is not None:
+                return {"ok": True, "skipped": True, "message": "Cloudflare WARP is already installed."}
+        except Exception:
+            pass
+        if not warp_install.auto_install_due(self.paths):
+            return {"ok": True, "skipped": True, "message": "WARP auto-install already failed recently."}
+        res = self.install_warp(manual=False)
+        if res.get("ok") and not res.get("skipped") and not self.wait_for_shutdown(0):
+            self.egress.invalidate()
+            if self.action_lock.acquire(timeout=5.0):
+                try:
+                    ok, detail = self.egress.prepare_warp()
+                finally:
+                    self.action_lock.release()
+            else:
+                ok, detail = False, "Could not prepare WARP because another action is running."
+            if ok:
+                self.events.emit("ok", "warp", f"WARP is ready: {detail}")
+            else:
+                self.events.emit("warn", "warp", f"WARP installed, but not ready yet: {detail}")
+            res["ready"] = bool(ok)
+            res["detail"] = detail
+        return res
+
+    def install_warp(self, *, manual: bool = False) -> dict[str, Any]:
+        """Download, verify, and install Cloudflare WARP when it is missing."""
+        if not self._warp_install_lock.acquire(blocking=manual):
+            return {"ok": False, "skipped": True, "message": "A WARP installation is already running."}
+        try:
+            self._warp_install_busy = True
+            self.events.emit("info", "warp", "Installing Cloudflare WARP…")
+            ok, detail = warp_install.install_warp(self.paths)
+            warp_install.note_attempt(self.paths, ok, detail, manual=manual)
+            if ok:
+                self.events.emit("ok", "warp", detail)
+            else:
+                self.events.emit("warn", "warp", f"Cloudflare WARP install failed: {detail}")
+            return {"ok": bool(ok), "message": detail}
+        finally:
+            self._warp_install_busy = False
+            self._warp_install_lock.release()
+
+    def warp_install_status(self) -> dict[str, Any]:
+        state = warp_install.load_state(self.paths)
+        try:
+            installed = self.paths.warp_cli() is not None
+        except Exception:
+            installed = False
+        try:
+            attempted = float(state.get("attempted_at") or 0.0)
+        except (TypeError, ValueError):
+            attempted = 0.0
+        return {
+            "installed": installed,
+            "busy": bool(self._warp_install_busy),
+            "attempted_at": attempted,
+            "ok": state.get("ok"),
+            "manual": bool(state.get("manual", False)),
+            "message": str(state.get("message") or ""),
+        }
 
     def stop(self) -> None:
         if self._stop_done:
@@ -218,7 +485,7 @@ class CouchHopApp:
 
     def startup_status(self) -> dict[str, bool]:
         try:
-            enabled = bool(self.settings.get("start_on_login", True))
+            enabled = bool(self.settings.get("start_on_login", False))
             return startup.status(enabled, self.startup_registry)
         except Exception:
             return {"supported": False, "registered": False, "enabled": False}
@@ -1235,8 +1502,8 @@ class CouchHopApp:
             except ValueError as exc:
                 return {"ok": False, "message": str(exc)}
             if "start_on_login" in clean:
-                before_enabled = bool(before.get("start_on_login", True))
-                after_enabled = bool(updated.get("start_on_login", True))
+                before_enabled = bool(before.get("start_on_login", False))
+                after_enabled = bool(updated.get("start_on_login", False))
                 if before_enabled != after_enabled:
                     ok = False
                     try:
@@ -1325,13 +1592,22 @@ class CouchHopApp:
 
     def repair_warp(self) -> dict[str, Any]:
         with self.action_lock:
+            installed_now = False
+            if self.paths.warp_cli() is None:
+                res = self.install_warp(manual=True)
+                if not res.get("ok"):
+                    return {"ok": False, "message": str(res.get("message") or "Cloudflare WARP could not be installed.")}
+                installed_now = True
+                self.egress.invalidate()
             ok, detail = self.egress.prepare_warp()
             if ok:
                 self.events.emit("ok", "warp", f"WARP is ready: {detail}")
                 info = self.refresh_ip(force=True)
-                return {"ok": True, "message": f"WARP is ready: {detail}", "ip": info.get("ip", "")}
+                prefix = "Cloudflare WARP installed. " if installed_now else ""
+                return {"ok": True, "message": f"{prefix}WARP is ready: {detail}", "ip": info.get("ip", "")}
+            message = f"Cloudflare WARP installed, but not ready: {detail}" if installed_now else detail
             self.events.emit("error", "warp", f"WARP repair failed: {detail}")
-            return {"ok": False, "message": detail}
+            return {"ok": False, "message": message}
 
     # ------------------------------------------------------------------ launching / folders
     def launch(self, target: str = "desktop") -> dict[str, Any]:
@@ -1427,6 +1703,9 @@ class CouchHopApp:
         stats.setdefault("handoff_attempts", 0)
         stats.setdefault("handoffs_failed", 0)
         stats.setdefault("forks", 0)
+        stats.setdefault("connection_refused", 0)
+        stats.setdefault("connection_repairs", 0)
+        stats.setdefault("connection_repairs_ok", 0)
         stats.update(
             blocked_count=blocked_count,
             resolved_count=resolved_count,
@@ -1456,6 +1735,7 @@ class CouchHopApp:
             },
             "egress": {
                 **egress_status,
+                "warp_install": self.warp_install_status(),
                 "ip": current_ip,
                 "ip_at": float(st.get("current_ip_at") or 0.0),
                 "ip_info": ip_info,
@@ -1477,6 +1757,7 @@ class CouchHopApp:
             "notifications": self.notifications.snapshot(),
             "last_probe": st.get("last_probe") or {},
             "last_error": st.get("last_error") or "",
+            "last_connection_repair": st.get("last_connection_repair") or {},
             "hop_count": int(st.get("hop_count") or 0),
             "last_hop_at": float(st.get("last_hop_at") or 0.0),
         }
