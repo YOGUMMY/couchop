@@ -17,23 +17,23 @@ Inspired by **openhop**. Made by **[YOGUMMY](https://github.com/YOGUMMY)**.
 
 ## Download
 
-Download **`CouchHop-2.5.0-win64.zip`** and the optional **`CouchHop-2.5.0-win64.zip.sha256`** from the [**v2.5.0 GitHub Release**](https://github.com/YOGUMMY/couchop/releases/tag/v2.5.0).
+Download **`CouchHop.zip`** and the optional **`CouchHop.zip.sha256`** from the [**v2.5.0 GitHub Release**](https://github.com/YOGUMMY/couchop/releases/tag/v2.5.0).
 
 CouchHop ships as a self-contained **one-folder** app: Python, `pywebview`, the local UI, proxy, watcher, guard, tray, notifications, and OpenCode integration are all bundled. No Python install or repository download is required.
 
-1. Extract `CouchHop-2.5.0-win64.zip`.
+1. Extract `CouchHop.zip`.
 2. Keep the `CouchHop` folder together (`CouchHop.exe` beside its `_internal` folder).
 3. Run `CouchHop\CouchHop.exe`.
 
-The folder opens the CouchHop desktop window, adds the tray icon, and starts the local API, proxy, watcher, and guard. Shipping one-folder in v2.5.0 avoids the per-launch DLL extraction of PyInstaller's one-file bootloader, which triggered antivirus and upload scanners. Earlier single-file releases are unchanged and still work.
+The folder opens the CouchHop desktop window, adds the tray icon, and starts the local API, proxy, watcher, and guard. Shipping one-folder in v2.5.0 avoids the per-launch DLL extraction of PyInstaller's one-file bootloader, which triggered antivirus and upload scanners, so the download is `CouchHop.zip` with `CouchHop.exe` inside it. Earlier single-file releases are unchanged and still work.
 
 > **SmartScreen:** the executable is not code-signed, so Windows may show a SmartScreen prompt on first launch. Choose **More info → Run anyway**.
 
 Optional checksum verification in PowerShell:
 
 ```powershell
-Get-FileHash .\CouchHop-2.5.0-win64.zip -Algorithm SHA256
-Get-Content .\CouchHop-2.5.0-win64.zip.sha256
+Get-FileHash .\CouchHop.zip -Algorithm SHA256
+Get-Content .\CouchHop.zip.sha256
 ```
 
 - **Already running?** Launching `CouchHop.exe` again opens another window attached to the existing backend. Launching with `--background` while an instance is already running exits quietly.
