@@ -1,9 +1,9 @@
 """Native Windows notification-area (system tray) icon for CouchHop.
 
 The tray runs a tiny hidden Win32 window on a dedicated daemon thread. It
-shows tray balloons for CouchHop notifications, opens the control center or
-settings on click, and exposes Quit. On non-Windows platforms every entry
-point degrades to a safe no-op so the rest of the app stays importable.
+opens the control center or settings on click and exposes Quit. It never shows
+balloons. On non-Windows platforms every entry point degrades to a safe no-op
+so the rest of the app stays importable.
 """
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import ctypes
 import sys
 import threading
 import time
-from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
@@ -24,28 +23,19 @@ APP_NAME = "CouchHop"
 TIP_TEXT = "CouchHop — OpenCode control center"
 
 NIM_ADD = 0
-NIM_MODIFY = 1
 NIM_DELETE = 2
 
 NIF_MESSAGE = 0x1
 NIF_ICON = 0x2
 NIF_TIP = 0x4
-NIF_INFO = 0x10
-
-NIIF_INFO = 0x1
-NIIF_WARNING = 0x2
-NIIF_ERROR = 0x3
 
 TRAY_ICON_ID = 1
 WM_APP = 0x8000
 WM_TRAYICON = WM_APP + 1
-WM_TRAY_WAKE = WM_APP + 2
-TIMER_BALLOON = 1
 
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
 WM_NULL = 0x0000
-WM_TIMER = 0x0113
 WM_CONTEXTMENU = 0x007B
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
@@ -67,59 +57,8 @@ MENU_OPEN = 1
 MENU_SETTINGS = 2
 MENU_QUIT = 3
 
-_TONE_FLAGS = {
-    "info": NIIF_INFO,
-    "ok": NIIF_INFO,
-    "warn": NIIF_WARNING,
-    "error": NIIF_ERROR,
-}
-
-
-def _tone_flag(tone: str) -> int:
-    return _TONE_FLAGS.get(str(tone or "info").lower(), NIIF_INFO)
-
-
 def _platform_supported() -> bool:
     return sys.platform == "win32"
-
-
-class BalloonQueue:
-    """Queues tray balloons and enforces a minimum gap between them."""
-
-    def __init__(self, cooldown: float = 0.0, clock: Callable[[], float] = time.time) -> None:
-        try:
-            self.cooldown = max(0.0, float(cooldown))
-        except (TypeError, ValueError):
-            self.cooldown = 0.0
-        self._clock = clock
-        self._items: deque[Any] = deque()
-        self._last: float | None = None
-        self._lock = threading.Lock()
-
-    def push(self, item: Any) -> int:
-        with self._lock:
-            self._items.append(item)
-            return len(self._items)
-
-    def next_due(self) -> tuple[Any | None, float | None]:
-        """Return ``(item, 0.0)`` when one is due, ``(None, wait)`` while cooling
-        down, or ``(None, None)`` when the queue is empty."""
-        with self._lock:
-            if not self._items:
-                return None, None
-            now = float(self._clock())
-            if self._last is not None and self.cooldown > 0.0:
-                elapsed = now - self._last
-                if elapsed < self.cooldown:
-                    return None, max(0.0, self.cooldown - elapsed)
-            item = self._items.popleft()
-            self._last = now
-            return item, 0.0
-
-    @property
-    def pending(self) -> int:
-        with self._lock:
-            return len(self._items)
 
 
 if _platform_supported():  # pragma: no cover - exercised on Windows only
@@ -284,7 +223,7 @@ else:  # pragma: no cover - non-Windows fallback
 
 
 class TrayIcon:
-    """System tray icon with click actions, context menu, and balloon alerts."""
+    """System tray icon with click actions and a context menu."""
 
     def __init__(
         self,
@@ -293,14 +232,11 @@ class TrayIcon:
         on_open: Callable[[], Any] | None = None,
         on_settings: Callable[[], Any] | None = None,
         on_quit: Callable[[], Any] | None = None,
-        balloon_cooldown: float = 3.0,
-        clock: Callable[[], float] = time.time,
     ) -> None:
         self.icon_path = Path(icon_path) if icon_path else None
         self.on_open = on_open
         self.on_settings = on_settings
         self.on_quit = on_quit
-        self._queue = BalloonQueue(balloon_cooldown, clock=clock)
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
         self._thread_id = 0
@@ -358,24 +294,6 @@ class TrayIcon:
             except Exception:
                 pass
         thread.join(timeout)
-
-    # ------------------------------------------------------------------ balloons
-    def notify(self, title: str, message: str, tone: str = "info") -> bool:
-        with self._lock:
-            if not self._alive:
-                return False
-            hwnd = self._hwnd
-        if not hwnd:
-            return False
-        clean_title = str(title or APP_NAME).replace("\x00", " ").strip()[:63] or APP_NAME
-        clean_message = str(message or "").replace("\x00", " ").strip()[:255]
-        self._queue.push((clean_title, clean_message, str(tone or "info").lower()))
-        try:
-            api = self._api or _get_api()
-            api.user32.PostMessageW(hwnd, WM_TRAY_WAKE, 0, 0)
-        except Exception:
-            pass
-        return True
 
     # ------------------------------------------------------------------ thread
     def _thread_main(self) -> None:
@@ -519,9 +437,6 @@ class TrayIcon:
         flags: int,
         *,
         tip: str | None = None,
-        info: str | None = None,
-        title: str | None = None,
-        tone: str | None = None,
     ) -> Any:
         wintypes = self._api.wintypes
         nid = NOTIFYICONDATAW()
@@ -535,10 +450,6 @@ class TrayIcon:
             nid.hIcon = self._hicon
         if flags & NIF_TIP:
             nid.szTip = (tip if tip is not None else TIP_TEXT)[:127]
-        if flags & NIF_INFO:
-            nid.szInfo = (info or "")[:255]
-            nid.szInfoTitle = (title or APP_NAME)[:63]
-            nid.dwInfoFlags = _tone_flag(tone or "info")
         return nid
 
     def _add_icon(self, api: Any) -> bool:
@@ -558,37 +469,8 @@ class TrayIcon:
     def _teardown_icon(self, api: Any) -> None:
         with self._lock:
             was_alive = self._alive
-        hwnd = self._hwnd
-        if hwnd:
-            try:
-                api.user32.KillTimer(hwnd, TIMER_BALLOON)
-            except Exception:
-                pass
         if was_alive:
             self._delete_icon(api)
-
-    # ------------------------------------------------------------------ balloons pump
-    def _pump_balloons(self) -> None:
-        api = self._api
-        if api is None:
-            return
-        while True:
-            item, wait = self._queue.next_due()
-            if item is not None:
-                title, message, tone = item
-                try:
-                    nid = self._make_nid(NIF_INFO, info=message, title=title, tone=tone)
-                    api.shell32.Shell_NotifyIconW(NIM_MODIFY, api.ctypes.byref(nid))
-                except Exception:
-                    pass
-                continue
-            if wait is not None and self._hwnd:
-                ms = max(1, int(wait * 1000.0 + 0.999))
-                try:
-                    api.user32.SetTimer(self._hwnd, TIMER_BALLOON, ms, None)
-                except Exception:
-                    pass
-            break
 
     # ------------------------------------------------------------------ menu / callbacks
     def _show_menu(self) -> int:
@@ -669,16 +551,6 @@ class TrayIcon:
                         self._invoke(self.on_settings)
                     elif cmd == MENU_QUIT:
                         self._invoke(self.on_quit)
-                return 0
-            if msg == WM_TRAY_WAKE:
-                self._pump_balloons()
-                return 0
-            if msg == WM_TIMER and int(wparam or 0) == TIMER_BALLOON:
-                try:
-                    user32.KillTimer(hwnd, TIMER_BALLOON)
-                except Exception:
-                    pass
-                self._pump_balloons()
                 return 0
             if msg == WM_CLOSE:
                 self._teardown_icon(api)

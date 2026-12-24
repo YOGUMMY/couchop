@@ -268,7 +268,8 @@ class SettingsSyncTests(TempEnvTestCase):
         settings = app.settings.all()
         self.assertIs(settings["start_on_login"], False)
         self.assertIs(settings["run_in_background"], True)
-        self.assertIs(settings["notifications_enabled"], True)
+        self.assertIs(settings["sound_enabled"], True)
+        self.assertNotIn("notifications_enabled", settings)
 
     def test_update_settings_syncs_startup_entry_both_ways(self) -> None:
         reg = FakeStartupRegistry()
@@ -325,7 +326,7 @@ class SettingsSyncTests(TempEnvTestCase):
             snap["app"]["desktop"],
             {"mode": "headless", "tray": False, "window": False, "background": False, "quitting": False},
         )
-        self.assertIn("notifications", snap)
+        self.assertNotIn("notifications", snap)
         self.assertTrue(app.update_settings({"start_on_login": True})["ok"])
         self.assertEqual(
             app.snapshot()["app"]["startup"],

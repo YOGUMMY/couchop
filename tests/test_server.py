@@ -5,6 +5,7 @@ import http.client
 import json
 import re
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from couchhop import __version__
@@ -232,37 +233,16 @@ class ServerTests(TempEnvTestCase):
         self.assertFalse(data["ok"])
         self.assertEqual(self.app.settings.get("custom_proxy"), "")
 
-    def test_notification_endpoints_mark_read_and_clear(self) -> None:
-        self.app.events.emit("warn", "opencode", "Free limit hit in “Chat A” (back around 12:00).")
-        self.app.events.emit("ok", "probe", "Fresh probe answered — this egress has free quota.")
-        ids = [item["id"] for item in self.app.notifications.snapshot()["items"]]
-        self.assertEqual(len(ids), 2)
-
-        # Cross-origin POSTs must not mutate notifications.
-        status, _, data, _ = self._json(
-            "POST", "/api/notifications/read", {"all": True}, origin="http://evil.example"
-        )
-        self.assertEqual(status, 403)
-        self.assertEqual(self.app.notifications.snapshot()["unread"], 2)
-
-        status, _, data, _ = self._json("POST", "/api/notifications/read", {"ids": [ids[0]]}, origin=self.origin)
-        self.assertEqual(status, 200)
-        self.assertTrue(data["ok"])
-        self.assertEqual(data["count"], 1)
-        self.assertEqual(data["notifications"]["unread"], 1)
-
-        status, _, data, _ = self._json("POST", "/api/notifications/read", {"all": True}, origin=self.origin)
-        self.assertEqual(status, 200)
-        self.assertTrue(data["ok"])
-        self.assertEqual(data["count"], 1)
-        self.assertEqual(data["notifications"]["unread"], 0)
-
-        status, _, data, _ = self._json("POST", "/api/notifications/clear", {}, origin=self.origin)
-        self.assertEqual(status, 200)
-        self.assertTrue(data["ok"])
-        self.assertEqual(data["count"], 2)
-        self.assertEqual(data["notifications"]["total"], 0)
-        self.assertEqual(data["notifications"]["items"], [])
+    def test_removed_notification_endpoints_are_gone(self) -> None:
+        # The notification center and desktop popup relay were removed in 2.7.
+        self.assertFalse(hasattr(self.app, "notifications"))
+        for path in ("/api/notifications/read", "/api/notifications/clear"):
+            status, _, data, _ = self._json("POST", path, {"message": "Hello"}, origin=self.origin)
+            self.assertEqual(status, 200)
+            self.assertFalse(data["ok"])
+            self.assertIn("Unknown API endpoint", data["message"])
+        self.assertNotIn("notifications", self.app.snapshot())
+        self.assertIn("sound_enabled", self.app.settings.all())
 
     def test_session_endpoints_validate_input(self) -> None:
         status, _, data, _ = self._json("POST", "/api/resume", {"session_id": ""}, origin=self.origin)
@@ -353,71 +333,22 @@ class ServerTests(TempEnvTestCase):
         self.assertFalse(other.running)
         self.assertEqual(other.host, "127.0.0.1")
 
-    # ------------------------------------------------------------------ /api/notify
-    def test_notify_endpoint_dispatches_to_desktop_popup(self) -> None:
-        calls: list[tuple[str, str]] = []
-
-        def fake_notify(message: str, tone: str = "info"):
-            calls.append((message, tone))
-            return {"ok": True, "message": "Popup queued."}
-
-        self.app.notify_desktop = fake_notify  # type: ignore[method-assign]
-        status, _, data, _ = self._json(
-            "POST",
-            "/api/notify",
-            {"message": "  Moved the chat to a fresh session.  ", "tone": "OK"},
-            origin=self.origin,
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(data, {"ok": True, "message": "Popup queued."})
-        self.assertEqual(calls, [("Moved the chat to a fresh session.", "ok")])
-
-        # Unknown tones fall back to info; missing/blank message is rejected.
-        status, _, data, _ = self._json("POST", "/api/notify", {"message": "Hello", "tone": "loud"}, origin=self.origin)
-        self.assertEqual(status, 200)
-        self.assertEqual(calls[-1], ("Hello", "info"))
-
-        for body in ({}, {"message": "   "}, {"message": None}):
-            status, _, data, _ = self._json("POST", "/api/notify", body, origin=self.origin)
+    # ------------------------------------------------------------------ removed popup relay
+    def test_notify_endpoint_is_removed(self) -> None:
+        # Old client builds may still POST here; they get a clean unknown-endpoint
+        # reply and no popup appears anywhere.
+        for tone in ("info", "ok", "warn", "error", "loud"):
+            status, _, data, _ = self._json(
+                "POST", "/api/notify", {"message": "Hello", "tone": tone}, origin=self.origin
+            )
             self.assertEqual(status, 200)
             self.assertFalse(data["ok"])
-            self.assertIn("Message is required", data["message"])
-        self.assertEqual(len(calls), 2)
-
-        # Cross-origin and unauthenticated POSTs never reach the popup layer.
-        status, _, _data, _ = self._json(
-            "POST", "/api/notify", {"message": "bad origin"}, origin="http://evil.example"
-        )
-        self.assertEqual(status, 403)
-        status, _, _data, _ = self._json(
-            "POST", "/api/notify", {"message": "no token"}, origin=self.origin, token="wrong"
-        )
-        self.assertEqual(status, 403)
-        self.assertEqual(len(calls), 2)
-
-    def test_notify_endpoint_truncates_long_messages(self) -> None:
-        calls: list[tuple[str, str]] = []
-
-        def fake_notify(message: str, tone: str = "info"):
-            calls.append((message, tone))
-            return {"ok": True, "message": "Popup queued."}
-
-        self.app.notify_desktop = fake_notify  # type: ignore[method-assign]
-        long_text = "x" * 600
-        status, _, data, _ = self._json("POST", "/api/notify", {"message": long_text}, origin=self.origin)
-        self.assertEqual(status, 200)
-        self.assertTrue(data["ok"])
-        sent, tone = calls[0]
-        self.assertEqual(len(sent), 399)
-        self.assertTrue(sent.endswith("\u2026"))
-        self.assertEqual(tone, "info")
-
-    def test_desktop_popup_route_reports_unavailable_notifier(self) -> None:
-        self.app.set_popup(None)
-        status, _, data, _ = self._json("POST", "/api/notify", {"message": "Hello"}, origin=self.origin)
-        self.assertEqual(status, 200)
-        self.assertFalse(data["ok"])
-        self.assertIn("Desktop popups", data["message"])
+            self.assertIn("Unknown API endpoint", data["message"])
+        self.assertFalse(hasattr(self.app, "notify_desktop"))
+        self.assertFalse(hasattr(self.app, "set_popup"))
+        self.assertFalse(hasattr(self.app, "set_notifier"))
+        js = (Path(__file__).resolve().parents[1] / "src" / "couchhop" / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("/api/notify", js)
 
 
 if __name__ == "__main__":

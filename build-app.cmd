@@ -28,7 +28,7 @@ if errorlevel 1 (
 )
 
 echo Building CouchHop.exe desktop app...
-%PY% -m PyInstaller --noconfirm --clean --onedir --windowed --name CouchHop --icon "assets\couchhop.ico" --version-file "version_info.txt" --paths src --add-data "assets\couchhop.ico;assets" --add-data "src\couchhop\web;couchhop\web" --collect-all webview launch.pyw
+%PY% -m PyInstaller --noconfirm --clean --onefile --windowed --name CouchHop --icon "assets\couchhop.ico" --version-file "version_info.txt" --paths src --add-data "assets\couchhop.ico;assets" --add-data "src\couchhop\web;couchhop\web" --collect-all webview launch.pyw
 if errorlevel 1 (
   echo Build failed.
   pause
@@ -36,6 +36,6 @@ if errorlevel 1 (
 )
 
 echo.
-echo Built %CD%\dist\CouchHop\CouchHop.exe
-echo Run CouchHop.exe from the dist\CouchHop folder.
+echo Built %CD%\dist\CouchHop.exe
+echo Run CouchHop.exe directly. No folder or zip needed.
 exit /b 0

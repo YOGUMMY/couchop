@@ -150,12 +150,9 @@ class DesktopController:
         icon: Path | None = None,
         mode: str = "webview",
         hidden_start: bool = False,
-        popup_factory: Callable[..., Any] | None = None,
     ) -> None:
         self.app = app
         self._tray_factory = tray_factory
-        self._popup_factory = popup_factory
-        self._popup: Any = None
         self.icon = icon
         self.mode = str(mode or "headless")
         self.hidden_start = bool(hidden_start)
@@ -216,91 +213,7 @@ class DesktopController:
             return False
         with self._lock:
             self._tray = tray
-        if self.app is not None:
-            try:
-                setter = getattr(self.app, "set_notifier", None)
-                if callable(setter):
-                    setter(getattr(tray, "notify", None))
-            except Exception:
-                pass
         return True
-
-    # ------------------------------------------------------------------ popup notifier
-    def start_notifier(self) -> bool:
-        """Start the native animated bottom-right popup layer.
-
-        Independent from the tray and from the main window so alerts still
-        animate (and ding) while CouchHop is minimized, hidden to the tray, or
-        running as a tray-only background instance.
-        """
-        with self._lock:
-            popup = self._popup
-            if popup is not None and bool(getattr(popup, "alive", True)):
-                return True
-            factory = self._popup_factory
-        if factory is None:
-            from .popup import PopupNotifier
-
-            factory = PopupNotifier
-        try:
-            popup = factory(on_click=self._on_tray_open)
-        except Exception:
-            return False
-        ok = False
-        try:
-            ok = bool(popup.start())
-        except Exception:
-            ok = False
-        if not ok:
-            try:
-                popup.stop()
-            except Exception:
-                pass
-            return False
-        with self._lock:
-            self._popup = popup
-        if self.app is not None:
-            try:
-                setter = getattr(self.app, "set_notifier", None)
-                if callable(setter):
-                    setter(getattr(popup, "notify", None))
-                binder = getattr(self.app, "set_popup", None)
-                if callable(binder):
-                    binder(popup)
-            except Exception:
-                pass
-        return True
-
-    @property
-    def notifier_alive(self) -> bool:
-        with self._lock:
-            popup = self._popup
-        if popup is None:
-            return False
-        try:
-            return bool(popup.alive)
-        except Exception:
-            return False
-
-    def stop_notifier(self) -> None:
-        with self._lock:
-            popup = self._popup
-            self._popup = None
-        if self.app is not None:
-            try:
-                setter = getattr(self.app, "set_notifier", None)
-                if callable(setter):
-                    setter(None)
-                binder = getattr(self.app, "set_popup", None)
-                if callable(binder):
-                    binder(None)
-            except Exception:
-                pass
-        if popup is not None:
-            try:
-                popup.stop()
-            except Exception:
-                pass
 
     @property
     def tray_alive(self) -> bool:
@@ -317,13 +230,6 @@ class DesktopController:
         with self._lock:
             tray = self._tray
             self._tray = None
-        if self.app is not None:
-            try:
-                setter = getattr(self.app, "set_notifier", None)
-                if callable(setter):
-                    setter(None)
-            except Exception:
-                pass
         if tray is not None:
             try:
                 tray.stop()

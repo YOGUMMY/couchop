@@ -772,88 +772,58 @@ class HopAndProbeTests(TempEnvTestCase):
         self.assertEqual(st["stats"]["hops_ok"], 1)
         self.assertEqual(len(st["hops"]), 2)
 
-    def test_hop_drives_desktop_popup_lifecycle(self) -> None:
-        events: list[tuple] = []
-
-        class FakePopup:
-            def hop_begin(self, lane: str = "warp") -> bool:
-                events.append(("begin", lane))
-                return True
-
-            def hop_progress(self, fraction=None) -> bool:
-                events.append(("progress", round(float(fraction), 2)))
-                return True
-
-            def hop_finish(self, ok: bool, lane: str = "warp", ip: str = "", detail: str = "") -> bool:
-                events.append(("finish", ok, lane, ip, detail))
-                return True
-
-        self.app.set_popup(FakePopup())
+    def test_hop_chime_only_on_verified_fresh_ip(self) -> None:
         st = self.app.state.data
         st.update(current_ip="203.0.113.1", current_ip_at=time.time(), current_lane="warp", protection=True)
+        st["burned"] = {"203.0.113.9": {"until": time.time() + 3600, "at": time.time(), "reason": "spent", "session": ""}}
         self.app.state.save()
 
-        # Success: progress climbs, completion carries the fresh IP.
-        self.ip_results = [{"ok": True, "ip": "203.0.113.2", "warp": "on"}]
-        res = self.app.hop_now(reason="test", manual=False)
+        with mock.patch("couchhop.app.play_ding") as ding:
+            # A fresh, unburned IP resets the free limit: one chime.
+            self.ip_results = [{"ok": True, "ip": "203.0.113.2", "warp": "on"}]
+            self.assertTrue(self.app.hop_now(reason="test", manual=False)["ok"])
+            self.assertEqual(ding.call_count, 1)
+
+            # Rotation failure: silent.
+            self.rotate_result = (False, "WARP rotate failed")
+            self.assertFalse(self.app.hop_now(reason="test", manual=False)["ok"])
+            self.assertEqual(ding.call_count, 1)
+            self.rotate_result = (True, "rotated")
+
+            # Unchanged IP after both attempts: silent.
+            self.ip_results = [
+                {"ok": True, "ip": "203.0.113.1", "warp": "on"},
+                {"ok": True, "ip": "203.0.113.1", "warp": "on"},
+            ]
+            with mock.patch("couchhop.app.time.sleep"):
+                self.assertFalse(self.app.hop_now(reason="test", manual=True)["ok"])
+            self.assertEqual(ding.call_count, 1)
+
+            # A changed IP already on the burn list does not reset the limit: silent.
+            self.ip_results = [{"ok": True, "ip": "203.0.113.9", "warp": "on"}]
+            self.assertFalse(self.app.hop_now(reason="test", manual=False)["ok"])
+            self.assertEqual(ding.call_count, 1)
+
+            # Chime switched off: a good hop stays silent.
+            self.app.settings.update({"sound_enabled": False})
+            self.ip_results = [{"ok": True, "ip": "203.0.113.3", "warp": "on"}]
+            self.assertTrue(self.app.hop_now(reason="test", manual=False)["ok"])
+            self.assertEqual(ding.call_count, 1)
+            self.app.settings.update({"sound_enabled": True})
+
+        # A broken audio device must never break the hop result.
+        with mock.patch("couchhop.app.play_ding", side_effect=RuntimeError("no audio")):
+            self.ip_results = [{"ok": True, "ip": "203.0.113.4", "warp": "on"}]
+            res = self.app.hop_now(reason="test", manual=False)
         self.assertTrue(res["ok"])
-        self.assertEqual(
-            events,
-            [
-                ("begin", "warp"),
-                ("progress", 0.12),
-                ("progress", 0.55),
-                ("finish", True, "warp", "203.0.113.2", ""),
-            ],
-        )
+        self.assertEqual(res["to_ip"], "203.0.113.4")
 
-        # Rotation failure closes the card with the failure detail.
-        events.clear()
-        self.rotate_result = (False, "WARP rotate failed")
-        res = self.app.hop_now(reason="test", manual=False)
-        self.assertFalse(res["ok"])
-        self.assertEqual(
-            events,
-            [("begin", "warp"), ("progress", 0.12), ("finish", False, "warp", "", "WARP rotate failed")],
-        )
-
-        # Unchanged IP after a retry: card goes through both attempts and fails.
-        events.clear()
-        self.rotate_result = (True, "rotated")
-        self.ip_results = [
-            {"ok": True, "ip": "203.0.113.1", "warp": "on"},
-            {"ok": True, "ip": "203.0.113.1", "warp": "on"},
-        ]
-        with mock.patch("couchhop.app.time.sleep"):
-            res = self.app.hop_now(reason="test", manual=True)
-        self.assertFalse(res["ok"])
-        self.assertEqual(events[0], ("begin", "warp"))
-        self.assertEqual(events[-1][0:3], ("finish", False, "warp"))
-        self.assertIn("spent or unchanged", events[-1][4])
-        self.assertEqual([e[1] for e in events if e[0] == "progress"], [0.12, 0.55, 0.54, 0.85])
-
-        # Turning Desktop popups off suppresses the whole rotation card.
-        events.clear()
-        self.app.settings.update({"notifications_enabled": False})
-        self.ip_results = [{"ok": True, "ip": "203.0.113.2", "warp": "on"}]
-        res = self.app.hop_now(reason="test", manual=False)
-        self.assertTrue(res["ok"])
-        self.assertEqual(events, [])
-        self.app.settings.update({"notifications_enabled": True})
-
-    def test_hop_on_custom_lane_never_opens_popup(self) -> None:
-        called: list[tuple] = []
-        self.app.set_popup(
-            SimpleNamespace(
-                hop_begin=lambda lane: called.append(("begin", lane)),
-                hop_progress=lambda fraction=None: called.append(("progress", fraction)),
-                hop_finish=lambda *a, **k: called.append(("finish", a, k)),
-            )
-        )
+    def test_hop_on_custom_lane_never_chimes(self) -> None:
         self.app.settings.update({"custom_proxy": "socks5://127.0.0.1:1080", "lane": "custom"})
-        res = self.app.hop_now(manual=False)
+        with mock.patch("couchhop.app.play_ding") as ding:
+            res = self.app.hop_now(manual=False)
         self.assertFalse(res["ok"])
-        self.assertEqual(called, [])
+        ding.assert_not_called()
 
     def test_run_probe_works_resets_counter_and_stores_last_probe(self) -> None:
         self.app.state.data.update(current_ip="198.51.100.1", current_ip_at=time.time())

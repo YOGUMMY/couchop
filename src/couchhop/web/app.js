@@ -20,9 +20,9 @@
   const VIEW_STORAGE_KEY = "couchhop.view.v1";
 
   const BASE_TITLE = "CouchHop — OpenCode Control Center";
-  // Native desktop popups own notifications. Client-side action results are
-  // forwarded to the same animated popup layer instead of in-page toasts.
-  const toastState = { lastKey: "", lastAt: 0 };
+  // Action results land quietly in the footer's "Local only" slot for a few
+  // seconds. No popups, no toasts, no notification center.
+  const statusState = { timer: 0, lastKey: "", lastAt: 0 };
   let pendingSettings = location.hash === "#settings";
 
   function readSavedView() {
@@ -246,25 +246,31 @@
     return data || { ok: false, message: "Empty response from CouchHop." };
   }
 
-  /* ------------------------------------------------------------------ native popup relay */
-  // Action results (and errors) are relayed to the CouchHop desktop process,
-  // which shows them through the same animated bottom-right native popup
-  // layer OpenHop-style instead of in-page toasts.
-  function toast(message, tone = "info", timeout) {
+  /* ------------------------------------------------------------------ footer status */
+  // The only in-app feedback: the footer's "Local only" text briefly becomes
+  // the action result, then resets. Nothing floats over the interface.
+  function flashStatus(message, tone = "info", timeout) {
     const text = String(message || "").trim();
     if (!text) return;
+    const el = $("#footer-local");
+    if (!el) return;
     const kind = ["info", "ok", "warn", "error"].includes(tone) ? tone : "info";
     const now = Date.now();
     const key = `${kind}:${text}`;
-    if (key === toastState.lastKey && now - toastState.lastAt < 1500) return;
-    toastState.lastKey = key;
-    toastState.lastAt = now;
-    const request = { message: text, tone: kind };
-    if (timeout) request.timeout = Number(timeout);
-    try {
-      const pending = api("/api/notify", request);
-      if (pending && typeof pending.catch === "function") pending.catch(() => {});
-    } catch (_err) { /* ignore */ }
+    if (key === statusState.lastKey && now - statusState.lastAt < 1500) return;
+    statusState.lastKey = key;
+    statusState.lastAt = now;
+    el.textContent = text;
+    el.dataset.tone = kind;
+    el.title = text;
+    if (statusState.timer) clearTimeout(statusState.timer);
+    const ms = Math.max(2500, Math.min(Number(timeout) || 6000, 12000));
+    statusState.timer = setTimeout(() => {
+      statusState.timer = 0;
+      el.textContent = "Local only";
+      delete el.dataset.tone;
+      el.removeAttribute("title");
+    }, ms);
   }
 
   function syncBusyClass() {
@@ -279,21 +285,21 @@
   async function runTask(fn) {
     if (state.busy) return;
     if (state.shuttingDown) {
-      toast("CouchHop is shutting down.", "warn");
+      flashStatus("CouchHop is shutting down.", "warn");
       return;
     }
     if (state.authBlocked) {
-      toast("Reload the CouchHop page to get a fresh session token.", "warn");
+      flashStatus("Reload the CouchHop page to get a fresh session token.", "warn");
       return;
     }
     setBusy(true);
     try {
       const out = await fn();
       if (out && out.message && !out.silent) {
-        toast(out.message, out.tone || "info", out.timeout);
+        flashStatus(out.message, out.tone || "info", out.timeout);
       }
     } catch (err) {
-      toast(err.message || String(err), "error");
+      flashStatus(err.message || String(err), "error");
     } finally {
       setBusy(false);
       if (!state.shuttingDown && !state.authBlocked) await refreshState();
@@ -510,11 +516,11 @@
       alerts.push(`<div class="burn-banner">${icon("alert")}<div><strong>Current IP is on the burn list${b.reason ? ` (${esc(b.reason)})` : ""}.</strong> Free quota should return around ${esc(fmtClock(b.until))} (${esc(fmtUntil(b.until))}). The guard will hop when it runs.</div></div>`);
     }
     if (on && wired && egress.ip_at && Date.now() / 1000 - Number(egress.ip_at) > 120) {
-      alerts.push(`<div class="burn-banner">${icon("alert")}<div><strong>IP check is stale.</strong> Last verified ${esc(fmtAgo(egress.ip_at))}. Open Advanced → Protection and press Check IP.</div></div>`);
+      alerts.push(`<div class="burn-banner">${icon("alert")}<div><strong>IP check is stale.</strong> Last verified ${esc(fmtAgo(egress.ip_at))}. Open Advanced and press Check IP to verify the current egress.</div></div>`);
     }
 
     const guardLabel = titleCase(gi.label || "Idle");
-    const guardSub = !on ? "Paused with protection" : blocked ? "Recovery in progress" : titleCase(String(g.last_note || "Watching for blocked sessions"));
+    const guardSub = !on ? "Turn routing on to resume" : blocked ? "Recovery in progress" : titleCase(String(g.last_note || "Watching for blocked sessions"));
     const guardTone = gi.tone === "ok" ? "ok" : gi.tone === "warn" ? "warn" : gi.tone === "bad" ? "bad" : "";
     const wireSub = wired
       ? `127.0.0.1:${proxyPort} · wired`
@@ -524,15 +530,11 @@
     const routeTone = on && wired ? "ok" : "warn";
     const sessionsTone = blocked > 0 ? "warn" : "ok";
 
-    const heroIcon = tone === "ok" ? "shield" : tone === "idle" ? "power" : "alert";
     hero.className = `overview-hero ov-hero-${tone}`;
     heroBody.innerHTML = `
-      <div class="ov-hero-main">
-        <div class="ov-hero-mark" aria-hidden="true">${icon(heroIcon)}</div>
-        <div class="ov-hero-copy">
-          <h1 class="ov-hero-title">${esc(title)}</h1>
-          <p class="ov-hero-sub">${esc(sub)}</p>
-        </div>
+      <div class="ov-hero-copy">
+        <h1 class="ov-hero-title">${esc(title)}</h1>
+        <p class="ov-hero-sub">${esc(sub)}</p>
       </div>
       ${alerts.length ? `<div class="ov-alerts">${alerts.join("")}</div>` : ""}`;
 
@@ -571,11 +573,11 @@
           <span class="ov-action-icon">${icon("play")}</span>
           <span class="ov-action-copy"><span class="ov-action-title">Launch OpenCode</span><span class="ov-action-sub">${esc(launchSub)}</span></span>
         </button>
-        <button class="ov-action" id="btn-hop" type="button" data-action="hop" ${canHop ? "" : "disabled"} title="${esc(canHop ? (active === "tor" ? "Get a fresh Tor exit address" : "Rotate the WARP egress IP now") : laneRotates ? "Wait for CouchHop to finish its current task" : "This egress lane has no rotation hook")}">
+        <button class="ov-action ov-action-secondary" id="btn-hop" type="button" data-action="hop" ${canHop ? "" : "disabled"} title="${esc(canHop ? (active === "tor" ? "Get a fresh Tor exit address" : "Rotate the WARP egress IP now") : laneRotates ? "Wait for CouchHop to finish its current task" : "This egress lane has no rotation hook")}">
           <span class="ov-action-icon">${icon("hop")}</span>
           <span class="ov-action-copy"><span class="ov-action-title">Hop now</span></span>
         </button>
-        <button class="ov-action" id="btn-fix" type="button" data-action="fix" ${state.connected && !busy ? "" : "disabled"} title="${esc(wired ? "Recheck route, wiring and guard" : "Wire OpenCode and restore protection")}">
+        <button class="ov-action ov-action-secondary" id="btn-fix" type="button" data-action="fix" ${state.connected && !busy ? "" : "disabled"} title="${esc(wired ? "Recheck route, wiring and guard" : "Wire OpenCode and restore protection")}">
           <span class="ov-action-icon">${icon("wrench")}</span>
           <span class="ov-action-copy"><span class="ov-action-title">Fix everything</span></span>
         </button>`;
@@ -618,8 +620,8 @@
     const lane = data.egress?.label || laneShort(data.egress?.active || "");
     const guardBeacon = gi.tone === "ok" ? "" : gi.tone === "warn" ? "warn" : gi.tone === "bad" ? "bad" : "dim";
     rail.innerHTML = `
-      <div class="rail-item" title="Guard state">
-        <span class="rail-k"><span class="live-beacon ${guardBeacon}"></span>Guard</span>
+      <div class="rail-item" title="Auto recovery state">
+        <span class="rail-k"><span class="live-beacon ${guardBeacon}"></span>Auto recovery</span>
         <span class="rail-v ${gi.tone === "ok" ? "ok" : gi.tone === "warn" ? "warn" : ""}">${esc(gi.label)}</span>
       </div>
       <span class="rail-div" aria-hidden="true"></span>
@@ -657,9 +659,9 @@
     if (on) {
       desc = wired
         ? `OpenCode is routed through 127.0.0.1:${data.proxy.port} via ${egress.label || laneShort(active)}.`
-        : "Protection is marked on, but OpenCode is not wired to CouchHop. Press Fix everything.";
+        : "CouchHop's route is active, but OpenCode is not wired to it yet. Press Fix everything.";
     } else if (data.opencode.wiring.foreign_proxy) {
-      desc = "OpenCode is using another proxy. Turning protection on backs up service.json and rewires it to CouchHop.";
+      desc = "OpenCode is using another proxy. Turning this on backs up service.json and rewires it to CouchHop.";
     } else {
       desc = "Turn on to route OpenCode through a clean egress and recover blocked sessions automatically.";
     }
@@ -742,9 +744,8 @@
     panel.innerHTML = `
       <div class="panel-head">
         <div class="panel-head-copy">
-          <div class="eyebrow">Egress</div>
-          <h2 class="panel-title">Protection</h2>
-          <div class="panel-sub">Route OpenCode through a clean egress and recover blocked sessions automatically.</div>
+          <h2 class="panel-title">Routing</h2>
+          <div class="panel-sub">Keep OpenCode on a clean egress with automatic recovery.</div>
         </div>
         <div class="panel-actions">
           <span class="badge ${laneAvailable ? "badge-resolved" : "badge-blocked"}">${esc(egress.label || laneShort(active))}</span>
@@ -753,10 +754,10 @@
       <div class="protection-layout">
         <div class="toggle-row ${on ? "is-on" : ""}">
           <div class="toggle-copy">
-            <div class="toggle-title">${on ? "Protection is on" : "Protection is paused"}</div>
+            <div class="toggle-title">Enable routing</div>
             <div class="toggle-desc">${esc(desc)}</div>
           </div>
-          <button class="switch" type="button" role="switch" aria-checked="${on}" aria-label="Toggle protection" data-action="toggle-protection"></button>
+          <button class="switch" type="button" role="switch" aria-checked="${on}" aria-label="Toggle routing" data-action="toggle-protection"></button>
         </div>
         ${banners.join("")}
         <div class="lane-grid" role="group" aria-label="Egress lane">${laneButtons}</div>
@@ -773,7 +774,7 @@
         </div>
         <div class="action-row">
           <button class="btn" type="button" data-action="hop" ${(active !== "warp" && active !== "tor") || busy || !state.connected ? "disabled" : ""} title="${active === "warp" || active === "tor" ? "Rotate the egress IP now" : "This lane has no rotation hook"}">${icon("hop")} Hop now</button>
-          <button class="btn" type="button" data-action="probe" ${busy || probeRunning || !state.connected ? "disabled" : ""} title="Open a fresh archived probe chat to test free quota">${icon("activity")} ${probeRunning ? "Probing…" : "Test quota"}</button>
+          <button class="btn btn-ghost" type="button" data-action="probe" ${busy || probeRunning || !state.connected ? "disabled" : ""} title="Open a fresh archived probe chat to test free quota">${icon("activity")} ${probeRunning ? "Probing…" : "Test quota"}</button>
           <span class="spacer"></span>
           <span class="probe-note">${esc(probeSummary(data.last_probe))}</span>
         </div>
@@ -819,17 +820,16 @@
     panel.innerHTML = `
       <div class="panel-head">
         <div class="panel-head-copy">
-          <div class="eyebrow">Guard</div>
           <h2 class="panel-title">Auto recovery</h2>
           <div class="panel-sub">Retries a blocked chat once, then continues it in a fresh chat seeded with compact context.</div>
         </div>
-        <div class="panel-actions"><span class="pill pill-${gi.tone}"><span class="dot"></span><span class="pill-text">${esc(gi.label)}</span></span></div>
+        <div class="panel-actions"><span class="status status-${gi.tone}"><span class="dot"></span><span class="status-text">${esc(gi.label)}</span></span></div>
       </div>
       <div class="guard-metric">
         <div class="metric-number ${blocked === 0 ? "zero" : ""}">${blocked}</div>
         <div class="metric-label"><strong>Blocked session${blocked === 1 ? "" : "s"}</strong>${blocked ? "waiting for recovery" : "nothing waiting"}</div>
       </div>
-      ${settingRow("auto_resume", "Auto recovery", "Retry the old chat, then continue fresh automatically.", s.auto_resume)}
+      ${settingRow("auto_resume", "Recover blocked chats", "Retry the old chat, then continue fresh automatically.", s.auto_resume)}
       ${settingRow("probe_before_resume", "Probe first", "Test a throwaway probe chat before touching real chats.", s.probe_before_resume)}
       ${settingRow("auto_hop_idle", "Auto-hop", "Rotate WARP or Tor when the current IP is spent.", s.auto_hop_idle)}
       <div class="guard-info">
@@ -840,7 +840,7 @@
         <div class="info-row"><span class="info-label">Last probe</span><span class="info-value">${esc(probeSummary(data.last_probe))}</span></div>
       </div>
       <div class="guard-footer">
-        <button class="btn btn-sm" type="button" data-action="wake">${icon("zap")} Nudge guard</button>
+        <button class="btn btn-sm" type="button" data-action="wake" title="Run an auto-recovery check now">${icon("zap")} Check now</button>
       </div>`;
   }
 
@@ -923,13 +923,13 @@
       ? ctx.recent_excerpt.filter((m) => m && String(m.text || "").trim())
       : [];
     if (!usedCompaction && !summaryChars && !messageCount && !promptChars && !request && !recent.length) return "";
-    const chips = [];
-    chips.push(usedCompaction
-      ? `<span class="ctx-chip amber">${icon("layers")} Latest compaction summary</span>`
-      : `<span class="ctx-chip">${icon("activity")} Recent messages only</span>`);
-    if (summaryChars) chips.push(`<span class="ctx-chip">${esc(summaryChars.toLocaleString())} char summary${ctx.summary_truncated ? " · trimmed" : ""}</span>`);
-    if (messageCount) chips.push(`<span class="ctx-chip">${esc(messageCount)} recent message${messageCount === 1 ? "" : "s"}</span>`);
-    if (promptChars) chips.push(`<span class="ctx-chip">${esc(promptChars.toLocaleString())} char seed prompt</span>`);
+    const facts = [];
+    facts.push(usedCompaction
+      ? `<span class="handoff-fact amber">${icon("layers")}Latest compaction summary</span>`
+      : `<span class="handoff-fact">${icon("activity")}Recent messages only</span>`);
+    if (summaryChars) facts.push(`<span class="handoff-fact">${esc(summaryChars.toLocaleString())} char summary${ctx.summary_truncated ? " · trimmed" : ""}</span>`);
+    if (messageCount) facts.push(`<span class="handoff-fact">${esc(messageCount)} recent message${messageCount === 1 ? "" : "s"}</span>`);
+    if (promptChars) facts.push(`<span class="handoff-fact">${esc(promptChars.toLocaleString())} char seed prompt</span>`);
     const recentHtml = recent.length ? `<details class="handoff-recent">
       <summary>${icon("chevronRight")}<span>Inspect ${recent.length} recent message${recent.length === 1 ? "" : "s"} in the seed</span></summary>
       <div class="handoff-recent-list">${recent.map((m) => `<div class="handoff-msg">
@@ -939,7 +939,7 @@
     </details>` : "";
     return `<div class="handoff-context">
       <div class="handoff-context-head"><span class="handoff-context-icon">${icon("layers")}</span><span>Context carried into the fresh chat</span></div>
-      <div class="handoff-chips">${chips.join("")}</div>
+      <div class="handoff-facts">${facts.join("")}</div>
       ${request ? `<div class="handoff-request">
         <div class="handoff-request-label">Latest unanswered request</div>
         <div class="handoff-request-text">${esc(request)}</div>
@@ -1159,6 +1159,21 @@
       </div>`;
     }).join("");
 
+    const hopList = (Array.isArray(data.hops) ? data.hops : []).slice(0, 4);
+    const hopCount = Math.max(Number(data.hop_count) || 0, hopList.length);
+    const hopRows = hopList.map((h) => {
+      const tone = h.ok === false ? "event-error" : "event-ok";
+      const fromIp = h.from_ip || "unknown";
+      const toIp = h.to_ip || "unknown";
+      const laneName = h.lane === "warp" ? "WARP" : laneShort(h.lane || "");
+      return `<div class="hop-row ${tone}">
+        <span class="hop-dot"></span>
+        <span class="hop-ips">${esc(fromIp)} → ${esc(toIp)}</span>
+        <span class="hop-lane">${esc(laneName)}</span>
+        <span class="hop-time" title="${esc(fmtDateTime(h.at))}">${esc(fmtAgo(h.at))}</span>
+      </div>`;
+    }).join("");
+
     panel.innerHTML = `
       <div class="panel-head">
         <div class="panel-head-copy">
@@ -1178,7 +1193,14 @@
         ${arrow}
         ${node(internetTone, "globe", "Internet", internetDetail)}
       </div>
-      <div class="lane-list">${laneRows}</div>`;
+      <div class="lane-list">${laneRows}</div>
+      <div class="route-hops">
+        <div class="route-hops-head">
+          <span class="route-hops-title">Recent hops</span>
+          <span class="route-hops-count">${esc(hopCount)} total</span>
+        </div>
+        ${hopList.length ? hopRows : `<div class="route-hops-empty">No hops recorded yet.</div>`}
+      </div>`;
   }
 
   function diagRow(label, tone, valueHtml, path, actionsHtml) {
@@ -1362,7 +1384,7 @@
     if (!data) return;
     const s = data.app.settings || {};
     const checkRows = [
-      ["auto_resume", "Auto-recover sessions", "Retry blocked chats when clean egress is ready; continue stale ones in a fresh chat."],
+      ["auto_resume", "Recover blocked chats", "Retry blocked chats when clean egress is ready; continue stale ones in a fresh chat."],
       ["probe_before_resume", "Probe before recovery", "Open a fresh archived probe chat first and only touch real sessions if it has quota."],
       ["auto_hop_idle", "Auto-hop spent IPs", "Rotate WARP or Tor when the current IP hits the free limit."],
       ["restore_direct_on_exit", "Restore OpenCode on exit", "Remove CouchHop proxy settings from service.json when CouchHop quits."],
@@ -1375,7 +1397,7 @@
     const backgroundRows = [
       ["start_on_login", "Start with Windows", "Launch CouchHop in the background when you sign in."],
       ["run_in_background", "Keep running in the background", "Closing the window hides CouchHop to the tray so proxy and recovery keep working."],
-      ["notifications_enabled", "Desktop popups", "Announce free limits, hops, progress, and recovery with animated popups and a ding on a fresh WARP address."],
+      ["sound_enabled", "Fresh IP chime", "Play a short chime only when a hop lands on a new, unburned IP and resets the free limit."],
     ].map(([key, title, desc]) => `<div class="check-row">
       <div class="check-copy"><div class="check-title">${esc(title)}</div><div class="check-desc">${esc(desc)}</div></div>
       <button class="switch" type="button" role="switch" aria-checked="${Boolean(s[key])}" aria-label="${esc(title)}" data-action="modal-setting" data-setting="${esc(key)}"></button>
@@ -1421,10 +1443,10 @@
           ${checkRows}
         </div>
         <div class="form-section">
-          <div class="form-section-title">Background &amp; notifications</div>
+          <div class="form-section-title">Background &amp; startup</div>
           ${backgroundRows}
           <div class="setting-status">${statusItems.join("")}</div>
-          <div class="field-hint">Saved changes update the Windows startup entry immediately. Notifications appear as animated popups in the bottom-right corner of your desktop, even while the window is minimized or hidden to the tray.</div>
+          <div class="field-hint">Saved changes update the Windows startup entry immediately. Closing the window keeps CouchHop running in the tray so the proxy and recovery guard stay active.</div>
         </div>
         <div class="form-section">
           <div class="form-section-title">Timing &amp; limits</div>
@@ -1445,7 +1467,7 @@
 
     openModal(modalShell({
       title: "Settings",
-      sub: "Recovery behavior, background, notifications, and custom egress. Changes apply immediately.",
+      sub: "Recovery behavior, background, startup, sound, and custom egress. Changes apply immediately.",
       body,
     }), { kind: "settings", focus: "#set-probe_model" });
   }
@@ -1635,7 +1657,7 @@
     if (!data) return;
     const b = data.opencode.wiring?.backups || {};
     if (!Number(b.count)) {
-      toast("No service.json backup exists yet.", "warn");
+      flashStatus("No service.json backup exists yet.", "warn");
       return;
     }
     askConfirm({
@@ -1673,10 +1695,10 @@
         try {
           const res = await api("/api/shutdown", {});
           state.shuttingDown = true;
-          toast(res.message || "CouchHop is shutting down.", "info", 6000);
+          flashStatus(res.message || "CouchHop is shutting down.", "info", 6000);
           renderShutdown();
         } catch (err) {
-          toast(err.message || String(err), "error");
+          flashStatus(err.message || String(err), "error");
         } finally {
           setBusy(false);
         }
@@ -1804,7 +1826,7 @@
 
   async function doQuickSetting(key, next) {
     const labels = {
-      auto_resume: "Auto recovery",
+      auto_resume: "Recover blocked chats",
       probe_before_resume: "Probe before recovery",
       auto_hop_idle: "Auto-hop",
     };
@@ -1818,7 +1840,7 @@
     const data = state.data;
     if (!data) return;
     if (lane === data.egress.active) {
-      toast(`Already using ${laneShort(lane)}.`, "info");
+      flashStatus(`Already using ${laneShort(lane)}.`, "info");
       return;
     }
     if (lane === "custom" && !String(data.app.settings?.custom_proxy || "").trim()) {
@@ -1837,9 +1859,9 @@
     if (!ip) return;
     try {
       await navigator.clipboard.writeText(ip);
-      toast("Egress IP copied.", "ok");
+      flashStatus("Egress IP copied.", "ok");
     } catch (_err) {
-      toast("Could not copy automatically. Select the IP and copy it manually.", "warn");
+      flashStatus("Could not copy automatically. Select the IP and copy it manually.", "warn");
     }
   }
 
@@ -1947,7 +1969,7 @@
       };
       for (const key of ["probe_timeout", "resume_timeout", "max_hops_without_success", "ip_refresh_seconds"]) {
         if (!Number.isFinite(patch[key])) {
-          toast(`Enter a valid number for ${key.replace(/_/g, " ")}.`, "warn");
+          flashStatus(`Enter a valid number for ${key.replace(/_/g, " ")}.`, "warn");
           return;
         }
       }
@@ -1971,7 +1993,7 @@
       const fd = new FormData(form);
       const url = String(fd.get("url") || "").trim();
       if (!url) {
-        toast("Enter a proxy URL.", "warn");
+        flashStatus("Enter a proxy URL.", "warn");
         return;
       }
       runTask(async () => {
@@ -2175,11 +2197,9 @@
     if (hero && heroBody) {
       hero.className = `overview-hero ov-hero-${tone}`;
       heroBody.innerHTML = `
-        <div class="ov-hero-main">
-          <div class="ov-hero-copy">
-            <h1 class="ov-hero-title">${esc(title)}</h1>
-            <p class="ov-hero-sub">${esc(sub)}</p>
-          </div>
+        <div class="ov-hero-copy">
+          <h1 class="ov-hero-title">${esc(title)}</h1>
+          <p class="ov-hero-sub">${esc(sub)}</p>
         </div>
         ${detail ? `<div class="ov-alerts"><div class="burn-banner">${icon("info")}<div>${esc(detail)}</div></div></div>` : ""}
         ${action ? `<div class="ov-notice-actions">${action}</div>` : ""}`;
@@ -2241,7 +2261,7 @@
           <h2 class="panel-title">CouchHop stopped</h2>
           <div class="panel-sub">The local proxy, watcher, and guard are off.</div>
         </div>
-        <div class="panel-actions"><span class="pill pill-dim"><span class="dot"></span><span class="pill-text">Offline</span></span></div>
+        <div class="panel-actions"><span class="status status-dim"><span class="dot"></span><span class="status-text">Offline</span></span></div>
       </div>
       <div class="empty-state">
         ${icon("power")}
@@ -2263,7 +2283,7 @@
       state.connected = true;
       state.everConnected = true;
       render();
-      if (everConnected && !wasConnected) toast("CouchHop reconnected.", "ok");
+      if (everConnected && !wasConnected) flashStatus("CouchHop reconnected.", "ok");
     } catch (err) {
       const wasConnected = state.connected;
       state.connected = false;
@@ -2276,7 +2296,7 @@
       }
       if (state.data) render();
       else renderOffline(err.message || "Connection failed.");
-      if (wasConnected) toast("Lost connection to CouchHop. Retrying…", "warn");
+      if (wasConnected) flashStatus("Lost connection to CouchHop. Retrying…", "warn");
     } finally {
       state.polling = false;
     }

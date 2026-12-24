@@ -269,20 +269,6 @@ class _Handler(BaseHTTPRequestHandler):
             return app.open_folder(str(data.get("which") or "data"))
         if path == "/api/open-link":
             return app.open_link(str(data.get("target") or "github"))
-        if path == "/api/notify":
-            message = str(data.get("message") or "").strip()
-            if not message:
-                return {"ok": False, "message": "Message is required."}
-            if len(message) > 400:
-                message = message[:398].rstrip() + "…"
-            tone = str(data.get("tone") or "info").strip().lower()
-            if tone not in ("info", "ok", "warn", "error"):
-                tone = "info"
-            return app.notify_desktop(message, tone)
-        if path == "/api/notifications/read":
-            return app.mark_notifications_read(mark_all=bool(data.get("all")), ids=data.get("ids"))
-        if path == "/api/notifications/clear":
-            return app.clear_notifications()
         if path == "/api/shutdown":
             threading.Timer(0.25, app.request_shutdown).start()
             return {"ok": True, "message": "CouchHop is shutting down."}

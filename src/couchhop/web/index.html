@@ -102,7 +102,7 @@
         <div class="advanced-head">
           <div>
             <h1 class="advanced-title">Advanced</h1>
-            <p class="advanced-sub">Protection, recovery queue, proxy traffic, routing, system checks and the live log.</p>
+            <p class="advanced-sub">Route, recovery queue, proxy traffic, system checks and the live log.</p>
           </div>
           <button class="btn btn-ghost btn-sm" type="button" data-action="set-view" data-view="simple">
             <svg viewBox="0 0 24 24" class="icon" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H5"/><path d="m11 6-6 6 6 6"/></svg>
@@ -117,15 +117,11 @@
 
         <section class="stats-grid" id="stats-grid" aria-label="Statistics"></section>
 
-        <section class="main-grid">
-          <div class="main-col">
-            <article class="panel sessions-panel" id="sessions-panel"></article>
-            <article class="panel activity-panel" id="activity-panel"></article>
-          </div>
-          <div class="main-col">
-            <article class="panel route-panel" id="route-panel"></article>
-            <article class="panel diagnostics-panel" id="diagnostics-panel"></article>
-          </div>
+        <section class="main-grid" aria-label="Recovery, routing, activity and diagnostics">
+          <article class="panel sessions-panel" id="sessions-panel"></article>
+          <article class="panel route-panel" id="route-panel"></article>
+          <article class="panel diagnostics-panel" id="diagnostics-panel"></article>
+          <article class="panel activity-panel" id="activity-panel"></article>
         </section>
       </section>
     </main>
@@ -136,7 +132,7 @@
         <span class="footer-dot">·</span>
         <span>v<span id="footer-version">__COUCHHOP_VERSION__</span></span>
         <span class="footer-dot">·</span>
-        <span>Local only</span>
+        <span class="footer-local" id="footer-local" role="status" aria-live="polite">Local only</span>
       </div>
       <div class="footer-meta">
         <span class="footer-credit">Inspired by openhop</span>

@@ -1,4 +1,4 @@
 """CouchHop — a local control center for keeping OpenCode sessions moving."""
 
-__version__ = "2.6.0"
+__version__ = "2.7.0"
 __app_name__ = "CouchHop"

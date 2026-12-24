@@ -13,11 +13,11 @@ from . import __version__, startup, warp_install
 from .egress import EgressManager, LANE_LABELS
 from .events import EventBus
 from .guard import Guard
-from .notifications import NotificationCenter
 from .opencode import OpenCodeClient
 from .paths import Paths
 from .proxy import LocalProxy
 from .settings import LANES, SettingsStore, StateStore
+from .sound import play_ding
 from .util import (
     DETACHED_PROCESS,
     format_clock,
@@ -81,8 +81,6 @@ class CouchHopApp:
         self.proxy = LocalProxy("127.0.0.1", int(self.settings.get("proxy_port", 42828)), self._upstream_provider, self.events)
         self.watcher = OpenCodeWatcher(self)
         self.guard = Guard(self)
-        self.notifications = NotificationCenter(self.events, self.settings)
-        self._popup: Any = None
         self._desktop_controller: Any = None
         self._desktop_mode = "headless"
         self.started_at = time.time()
@@ -447,7 +445,6 @@ class CouchHopApp:
         with self.state_lock:
             self.state.save()
         self.events.emit("info", "app", "CouchHop stopped.")
-        self.notifications.close()
         self._shutdown_event.set()
 
     def request_shutdown(self) -> None:
@@ -456,65 +453,19 @@ class CouchHopApp:
     def wait_for_shutdown(self, timeout: float | None = None) -> bool:
         return self._shutdown_event.wait(timeout)
 
-    # ------------------------------------------------------------------ desktop / startup / notifications
-    def set_notifier(self, fn: Any) -> None:
-        self.notifications.set_notifier(fn if callable(fn) else None)
-
-    def set_popup(self, popup: Any) -> None:
-        self._popup = popup if popup is not None else None
-
-    def desktop_popups_enabled(self) -> bool:
+    # ------------------------------------------------------------------ desktop / startup / sound
+    def chime_enabled(self) -> bool:
         try:
-            return bool(self.settings.get("notifications_enabled", True))
+            return bool(self.settings.get("sound_enabled", True))
         except Exception:
             return True
 
-    def notify_desktop(self, message: str, tone: str = "info") -> dict[str, Any]:
-        """Show a one-off desktop popup for a client action result."""
-        text = str(message or "").strip()
-        if not text:
-            return {"ok": False, "message": "Message is required."}
-        if not self.desktop_popups_enabled():
-            return {"ok": False, "message": "Desktop popups are disabled."}
-        clean = str(tone or "info").strip().lower()
-        if clean not in ("info", "ok", "warn", "error"):
-            clean = "info"
-        popup = self._popup
-        if popup is None:
-            return {"ok": False, "message": "Desktop popups are not running."}
-        titles = {"ok": "Done", "warn": "Heads up", "error": "Something went wrong", "info": "CouchHop"}
-        try:
-            shown = bool(popup.notify(titles[clean], text, clean))
-        except Exception:
-            shown = False
-        if not shown:
-            return {"ok": False, "message": "Desktop popup could not be queued."}
-        return {"ok": True, "message": "Popup queued."}
-
-    def _popup_begin(self, lane: str) -> None:
-        popup = self._popup
-        if popup is None or not self.desktop_popups_enabled():
+    def _chime_fresh_ip(self) -> None:
+        """Play the ding only after a verified fresh IP resets the free limit."""
+        if not self.chime_enabled():
             return
         try:
-            popup.hop_begin(lane)
-        except Exception:
-            pass
-
-    def _popup_progress(self, fraction: float) -> None:
-        popup = self._popup
-        if popup is None or not self.desktop_popups_enabled():
-            return
-        try:
-            popup.hop_progress(fraction)
-        except Exception:
-            pass
-
-    def _popup_finish(self, ok: bool, lane: str, ip: str = "", detail: str = "") -> None:
-        popup = self._popup
-        if popup is None or not self.desktop_popups_enabled():
-            return
-        try:
-            popup.hop_finish(ok, lane=lane, ip=ip, detail=detail)
+            play_ding()
         except Exception:
             pass
 
@@ -548,24 +499,6 @@ class CouchHopApp:
             return startup.status(enabled, self.startup_registry)
         except Exception:
             return {"supported": False, "registered": False, "enabled": False}
-
-    def mark_notifications_read(self, mark_all: bool = False, ids: Any = None) -> dict[str, Any]:
-        count = self.notifications.mark_read(mark_all=mark_all, ids=ids)
-        return {
-            "ok": True,
-            "count": count,
-            "message": "",
-            "notifications": self.notifications.snapshot(),
-        }
-
-    def clear_notifications(self) -> dict[str, Any]:
-        count = self.notifications.clear()
-        return {
-            "ok": True,
-            "count": count,
-            "message": "",
-            "notifications": self.notifications.snapshot(),
-        }
 
     # ------------------------------------------------------------------ probe IDs / ignored sessions
     def note_probe_session(self, sid: str) -> None:
@@ -766,9 +699,7 @@ class CouchHopApp:
             old_ip = str(self.state.data.get("current_ip") or "")
         attempts = 2 if manual else 1
         last_hop: dict[str, Any] | None = None
-        self._popup_begin(lane)
         for attempt in range(attempts):
-            self._popup_progress(0.12 + attempt * 0.42)
             self.events.emit("info", "egress", f"Hopping egress via {LANE_LABELS.get(lane, lane)}" + (" (retry)…" if attempt else "…"))
             ok, detail = self.egress.rotate(lane)
             if not ok:
@@ -777,9 +708,7 @@ class CouchHopApp:
                     self.state.data["last_error"] = detail
                     self.state.save()
                 self.events.emit("error", "egress", f"Hop failed: {detail}")
-                self._popup_finish(False, lane, detail=detail)
                 return {"ok": False, "message": detail}
-            self._popup_progress(0.55 + attempt * 0.3)
             info = self.refresh_ip(force=True)
             if not info.get("ok"):
                 detail2 = f"Egress rotated, but the new IP could not be verified: {info.get('error') or 'unknown error'}"
@@ -788,7 +717,6 @@ class CouchHopApp:
                     self.state.data["last_error"] = detail2
                     self.state.save()
                 self.events.emit("warn", "egress", detail2)
-                self._popup_finish(False, lane, detail=detail2)
                 return {"ok": False, "message": detail2}
             new_ip = str(info.get("ip") or "")
             same = bool(old_ip and new_ip == old_ip)
@@ -836,7 +764,7 @@ class CouchHopApp:
                     extra.append(str(info["loc"]))
                 suffix = f" ({' · '.join(extra)})" if extra else ""
                 self.events.emit("ok", "egress", f"Egress hopped: {old_ip or '—'} → {new_ip}{suffix}")
-                self._popup_finish(True, lane, ip=new_ip)
+                self._chime_fresh_ip()
                 self.wake_guard()
                 return {"ok": True, "message": f"New egress IP: {new_ip}", "from_ip": old_ip, "to_ip": new_ip, "hop": hop}
             if same:
@@ -846,7 +774,6 @@ class CouchHopApp:
             if attempt + 1 < attempts:
                 time.sleep(1.0)
         msg = "Hop produced a spent or unchanged IP. Try again, or switch lanes."
-        self._popup_finish(False, lane, detail=msg)
         return {"ok": False, "message": msg, "from_ip": old_ip, "to_ip": (last_hop or {}).get("to_ip", ""), "hop": last_hop}
 
     # ------------------------------------------------------------------ quota probe
@@ -1820,7 +1747,6 @@ class CouchHopApp:
             "handoffs": handoffs,
             "stats": stats,
             "events": events,
-            "notifications": self.notifications.snapshot(),
             "last_probe": st.get("last_probe") or {},
             "last_error": st.get("last_error") or "",
             "last_connection_repair": st.get("last_connection_repair") or {},
