@@ -469,6 +469,7 @@
   /* ------------------------------------------------------------------ render */
   function showPanels() {
     $("#overview-panel")?.classList.remove("hidden");
+    $("#overview-facts")?.classList.remove("hidden");
     $("#overview-actions")?.classList.remove("hidden");
     $("#overview-extra")?.classList.remove("hidden");
     $("#overview-hint")?.classList.remove("hidden");
@@ -507,6 +508,7 @@
   function renderOverview(data) {
     const hero = $("#overview-hero");
     const heroBody = $("#overview-hero-body");
+    const facts = $("#overview-facts");
     const actions = $("#overview-actions");
     const controls = $("#overview-controls");
     const recent = $("#overview-recent");
@@ -603,8 +605,10 @@
           <p class="ov-hero-sub">${esc(sub)}</p>
         </div>
       </div>
-      ${alerts.length ? `<div class="ov-alerts">${alerts.join("")}</div>` : ""}
-      <div class="ov-facts">
+      ${alerts.length ? `<div class="ov-alerts">${alerts.join("")}</div>` : ""}`;
+
+    if (facts) {
+      facts.innerHTML = `
         <div class="ov-fact">
           <div class="ov-fact-k">Route</div>
           <div class="ov-fact-v ${routeTone}">${esc(lane)}</div>
@@ -624,8 +628,8 @@
           <div class="ov-fact-k">Sessions</div>
           <div class="ov-fact-v ${sessionsTone}">${blocked} blocked</div>
           <div class="ov-fact-s">${resolved} resolved · ${tracked} tracked</div>
-        </div>
-      </div>`;
+        </div>`;
+    }
 
     if (actions) {
       const laneRotates = active === "warp" || active === "tor";
@@ -672,7 +676,7 @@
       const events = Array.isArray(data.events) ? [...data.events].reverse() : [];
       const n = data.notifications || {};
       const unread = Number(n.unread) || 0;
-      const slice = events.slice(0, 4);
+      const slice = events.slice(0, 40);
       const rows = slice.map((ev) => {
         const level = ["info", "ok", "warn", "error", "debug"].includes(ev.level) ? ev.level : "info";
         return `<div class="ov-feed-row event-${level}">
@@ -2436,6 +2440,7 @@
         ${detail ? `<div class="ov-alerts"><div class="burn-banner">${icon("info")}<div>${esc(detail)}</div></div></div>` : ""}
         ${action ? `<div class="ov-notice-actions">${action}</div>` : ""}`;
     }
+    $("#overview-facts")?.classList.add("hidden");
     $("#overview-actions")?.classList.add("hidden");
     $("#overview-extra")?.classList.add("hidden");
     $("#overview-hint")?.classList.add("hidden");

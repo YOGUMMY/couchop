@@ -51,7 +51,8 @@ Get-Content .\CouchHop-2.5.0-win64.zip.sha256
 - **Tray-only background starts.** `--background` and the Windows startup shortcut now start only the backend and tray icon. No WebView2/browser window or hidden Edge process is created until **Open** or **Settings** is selected from the tray menu.
 - **One-folder desktop build.** `build-app.cmd` now produces `dist\CouchHop\CouchHop.exe` (`--onedir`) instead of extracting bundled DLLs into a temp folder on every run. The release zip is the `CouchHop` folder.
 - **Graphite UI pass.** Deep purple gradients, glows, aurora blobs, nested cards, pill overload, tiny mono labels, decorative arrows, and mismatched switches are gone. The app uses warm graphite surfaces, one copper accent, system fonts, a single 40×24 switch, clear section headers, unified buttons, and one set of controls docked in the Overview hero. All v2.4.x features remain.
-- **Quality:** 279 tests and 46 subtests pass; rebuilt one-folder `CouchHop.exe` with `2.5.0` Windows version metadata.
+- **No dead space.** Overview now spans the window: the four status facts run full width, Protection essentials sits in a four-column strip, and Recent activity fills the remaining height with an internally scrolling feed. Advanced balances Sessions + Activity against Egress route + Diagnostics in two independent columns, so the route panel sizes to its content instead of stretching beside Diagnostics.
+- **Quality:** 279 tests and 46 subtests pass; rebuilt one-folder `CouchHop.exe` with `2.5.0` Windows version metadata (including the Overview and Advanced dead-space fix).
 
 ### Earlier releases
 
