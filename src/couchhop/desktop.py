@@ -27,11 +27,12 @@ from .tray import TrayIcon
 
 APP_NAME = "CouchHop"
 WINDOW_TITLE = "CouchHop"
-WINDOW_WIDTH = 1320
-WINDOW_HEIGHT = 900
-MIN_WIDTH = 1020
-MIN_HEIGHT = 680
-BACKGROUND = "#141312"
+# Compact Overview is the default window; Advanced expands to its own size.
+WINDOW_WIDTH = 900
+WINDOW_HEIGHT = 640
+MIN_WIDTH = 820
+MIN_HEIGHT = 560
+BACKGROUND = "#18130f"
 
 
 def app_icon() -> Path | None:
@@ -149,9 +150,12 @@ class DesktopController:
         icon: Path | None = None,
         mode: str = "webview",
         hidden_start: bool = False,
+        popup_factory: Callable[..., Any] | None = None,
     ) -> None:
         self.app = app
         self._tray_factory = tray_factory
+        self._popup_factory = popup_factory
+        self._popup: Any = None
         self.icon = icon
         self.mode = str(mode or "headless")
         self.hidden_start = bool(hidden_start)
@@ -220,6 +224,83 @@ class DesktopController:
             except Exception:
                 pass
         return True
+
+    # ------------------------------------------------------------------ popup notifier
+    def start_notifier(self) -> bool:
+        """Start the native animated bottom-right popup layer.
+
+        Independent from the tray and from the main window so alerts still
+        animate (and ding) while CouchHop is minimized, hidden to the tray, or
+        running as a tray-only background instance.
+        """
+        with self._lock:
+            popup = self._popup
+            if popup is not None and bool(getattr(popup, "alive", True)):
+                return True
+            factory = self._popup_factory
+        if factory is None:
+            from .popup import PopupNotifier
+
+            factory = PopupNotifier
+        try:
+            popup = factory(on_click=self._on_tray_open)
+        except Exception:
+            return False
+        ok = False
+        try:
+            ok = bool(popup.start())
+        except Exception:
+            ok = False
+        if not ok:
+            try:
+                popup.stop()
+            except Exception:
+                pass
+            return False
+        with self._lock:
+            self._popup = popup
+        if self.app is not None:
+            try:
+                setter = getattr(self.app, "set_notifier", None)
+                if callable(setter):
+                    setter(getattr(popup, "notify", None))
+                binder = getattr(self.app, "set_popup", None)
+                if callable(binder):
+                    binder(popup)
+            except Exception:
+                pass
+        return True
+
+    @property
+    def notifier_alive(self) -> bool:
+        with self._lock:
+            popup = self._popup
+        if popup is None:
+            return False
+        try:
+            return bool(popup.alive)
+        except Exception:
+            return False
+
+    def stop_notifier(self) -> None:
+        with self._lock:
+            popup = self._popup
+            self._popup = None
+        if self.app is not None:
+            try:
+                setter = getattr(self.app, "set_notifier", None)
+                if callable(setter):
+                    setter(None)
+                binder = getattr(self.app, "set_popup", None)
+                if callable(binder):
+                    binder(None)
+            except Exception:
+                pass
+        if popup is not None:
+            try:
+                popup.stop()
+            except Exception:
+                pass
 
     @property
     def tray_alive(self) -> bool:
@@ -518,12 +599,26 @@ class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_ulong),
+        ("rcMonitor", _RECT),
+        ("rcWork", _RECT),
+        ("dwFlags", ctypes.c_ulong),
+    ]
+
+
 _USER32_LOCK = threading.Lock()
 _USER32: Any = None
 
 _WM_NCLBUTTONDOWN = 0x00A1
 _HTCAPTION = 2
 _SW_MINIMIZE = 6
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SPI_GETWORKAREA = 0x0030
+_MONITOR_DEFAULTTONEAREST = 2
+_WINDOW_MARGIN = 16
 
 
 def _user32() -> Any:
@@ -551,6 +646,10 @@ def _user32() -> Any:
             ("GetCursorPos", [ctypes.POINTER(_POINT)], ctypes.c_int),
             ("SendMessageW", [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t], ctypes.c_ssize_t),
             ("PostMessageW", [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t], ctypes.c_int),
+            ("SetWindowPos", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint], ctypes.c_int),
+            ("MonitorFromWindow", [ctypes.c_void_p, ctypes.c_uint], ctypes.c_void_p),
+            ("GetMonitorInfoW", [ctypes.c_void_p, ctypes.POINTER(_MONITORINFO)], ctypes.c_int),
+            ("SystemParametersInfoW", [ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint], ctypes.c_int),
         )
         for name, argtypes, restype in signatures:
             func = getattr(api, name, None)
@@ -856,6 +955,110 @@ class WindowChromeBridge:
         if code is None:
             return {"ok": False}
         return self._native_loop(code)
+
+    def set_window_size(self, width: Any, height: Any) -> dict[str, Any]:
+        """Resize the app window for compact Overview or expanded Advanced.
+
+        Sizes are logical (96-dpi) pixels, clamped to the current monitor's
+        work area and kept fully on-screen. The window stays normal (never
+        maximized) and hidden windows remain hidden.
+        """
+        try:
+            wanted_w = int(round(float(width)))
+            wanted_h = int(round(float(height)))
+        except (TypeError, ValueError):
+            return {"ok": False}
+        if wanted_w <= 0 or wanted_h <= 0:
+            return {"ok": False}
+        wanted_w = max(MIN_WIDTH, min(wanted_w, 4000))
+        wanted_h = max(MIN_HEIGHT, min(wanted_h, 3000))
+        hwnd = self._hwnd()
+        window = self._window_ref()
+        user32 = _user32()
+        if sys.platform != "win32" or not hwnd or user32 is None:
+            if window is None:
+                return {"ok": False}
+            try:
+                window.resize(wanted_w, wanted_h)
+                return {"ok": True, "width": wanted_w, "height": wanted_h}
+            except Exception:
+                return {"ok": False}
+
+        scale = _window_scale(hwnd)
+        rect = _RECT()
+        try:
+            if not user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rect)):
+                return {"ok": False}
+        except Exception:
+            return {"ok": False}
+        work = _RECT()
+        work_ok = False
+        try:
+            monitor = user32.MonitorFromWindow(ctypes.c_void_p(hwnd), _MONITOR_DEFAULTTONEAREST)
+            info = _MONITORINFO()
+            info.cbSize = ctypes.sizeof(_MONITORINFO)
+            if monitor and user32.GetMonitorInfoW(ctypes.c_void_p(monitor), ctypes.byref(info)):
+                work = info.rcWork
+                work_ok = True
+        except Exception:
+            work_ok = False
+        if not work_ok:
+            try:
+                work_ok = bool(user32.SystemParametersInfoW(_SPI_GETWORKAREA, 0, ctypes.byref(work), 0))
+            except Exception:
+                work_ok = False
+
+        target_w = int(round(wanted_w * scale))
+        target_h = int(round(wanted_h * scale))
+        left = int(rect.left)
+        top = int(rect.top)
+        if work_ok:
+            margin = int(round(_WINDOW_MARGIN * scale))
+            max_w = max(int(round(MIN_WIDTH * scale * 0.75)), (work.right - work.left) - margin * 2)
+            max_h = max(int(round(MIN_HEIGHT * scale * 0.75)), (work.bottom - work.top) - margin * 2)
+            target_w = min(target_w, max_w)
+            target_h = min(target_h, max_h)
+            if left + target_w > work.right - margin:
+                left = (work.right - margin) - target_w
+            if left < work.left + margin:
+                left = work.left + margin
+            if top + target_h > work.bottom - margin:
+                top = (work.bottom - margin) - target_h
+            if top < work.top + margin:
+                top = work.top + margin
+
+        try:
+            moved = user32.SetWindowPos(
+                ctypes.c_void_p(hwnd),
+                None,
+                left,
+                top,
+                target_w,
+                target_h,
+                _SWP_NOZORDER | _SWP_NOACTIVATE,
+            )
+        except Exception:
+            moved = 0
+        if not moved:
+            # Fall back to pywebview's resize path when Win32 refuses.
+            if window is not None:
+                try:
+                    window.resize(wanted_w, wanted_h)
+                    return {"ok": True, "width": wanted_w, "height": wanted_h}
+                except Exception:
+                    pass
+            return {"ok": False}
+        final = _RECT()
+        try:
+            if user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(final)):
+                return {
+                    "ok": True,
+                    "width": int(round((final.right - final.left) / scale)),
+                    "height": int(round((final.bottom - final.top) / scale)),
+                }
+        except Exception:
+            pass
+        return {"ok": True, "width": wanted_w, "height": wanted_h}
 
     # ------------------------------------------------------------------ native loops
     def _native_loop(self, hit_code: int) -> dict[str, Any]:

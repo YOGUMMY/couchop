@@ -129,6 +129,10 @@ def main(argv: list[str] | None = None) -> int:
             controller.start_tray()
         except Exception:
             pass
+        try:
+            controller.start_notifier()
+        except Exception:
+            pass
     server = WebServer(app, host=host, port=requested_ui)
     try:
         app.start()
@@ -144,6 +148,10 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
         if controller is not None:
+            try:
+                controller.stop_notifier()
+            except Exception:
+                pass
             try:
                 controller.stop_tray()
             except Exception:
@@ -213,6 +221,10 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         pass
     if controller is not None:
+        try:
+            controller.stop_notifier()
+        except Exception:
+            pass
         try:
             controller.stop_tray()
         except Exception:

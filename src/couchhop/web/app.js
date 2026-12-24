@@ -20,23 +20,9 @@
   const VIEW_STORAGE_KEY = "couchhop.view.v1";
 
   const BASE_TITLE = "CouchHop — OpenCode Control Center";
-  const NOTIFY_FILTERS = [
-    ["all", "All"],
-    ["unread", "Unread"],
-    ["limit", "Limits"],
-    ["recovery", "Recovery"],
-    ["probe", "Probes"],
-    ["egress", "Egress"],
-    ["protection", "Protection"],
-    ["system", "System"],
-  ];
-  const notify = {
-    ready: false,
-    seen: new Set(),
-    maxId: 0,
-    fingerprint: "",
-    filter: "all",
-  };
+  // Native desktop popups own notifications. Client-side action results are
+  // forwarded to the same animated popup layer instead of in-page toasts.
+  const toastState = { lastKey: "", lastAt: 0 };
   let pendingSettings = location.hash === "#settings";
 
   function readSavedView() {
@@ -63,31 +49,63 @@
       try { window.scrollTo({ top: 0, behavior: "smooth" }); } catch (_err) { /* ignore */ }
     }
     syncOverviewLayout();
+    fitWindowToView(next);
   }
 
   function syncOverviewLayout() {
     const topbarRight = document.querySelector(".topbar-right");
     const dock = $("#overview-hero-dock");
-    const bell = document.querySelector(".bell-wrap");
-    if (!topbarRight || !bell) return;
+    if (!topbarRight) return;
     const desktopSimple = document.body.classList.contains("has-titlebar") && document.body.dataset.view === "simple";
     const items = [
-      $("#pill-protection"),
-      $("#pill-wiring"),
       document.querySelector(".view-switch"),
       $("#btn-settings"),
     ].filter(Boolean);
     if (desktopSimple) {
       if (dock) {
-        for (const el of [...items, bell]) {
+        for (const el of items) {
           if (el.parentElement !== dock) dock.appendChild(el);
         }
       }
       return;
     }
     // Advanced view or browser fallback: controls return to the top bar in order.
-    if (bell.parentElement !== topbarRight) topbarRight.appendChild(bell);
-    for (const el of items) topbarRight.insertBefore(el, bell);
+    for (const el of items) topbarRight.appendChild(el);
+  }
+
+  const VIEW_SIZES = { simple: [900, 640], advanced: [1220, 840] };
+  let fittingView = false;
+  let fitWanted = null;
+
+  function fitWindowToView(view) {
+    const wanted = view === "advanced" ? "advanced" : "simple";
+    const api = chrome.api || windowApi();
+    if (!api || typeof api.set_window_size !== "function") {
+      fitWanted = null;
+      return;
+    }
+    if (fittingView) {
+      fitWanted = wanted;
+      return;
+    }
+    const size = VIEW_SIZES[wanted];
+    fittingView = true;
+    const done = () => {
+      fittingView = false;
+      const next = fitWanted;
+      fitWanted = null;
+      if (next && next !== wanted) fitWindowToView(next);
+    };
+    try {
+      const pending = api.set_window_size(size[0], size[1]);
+      if (pending && typeof pending.then === "function") {
+        pending.catch(() => {}).then(done);
+      } else {
+        done();
+      }
+    } catch (_err) {
+      done();
+    }
   }
 
   /* ------------------------------------------------------------------ icons */
@@ -125,7 +143,6 @@
     arrowUp: '<path d="M12 19V5"/><path d="m6 11 6-6 6 6"/>',
     arrowDown: '<path d="M12 5v14"/><path d="m18 13-6 6-6-6"/>',
     pulse: '<path d="M3 12h4l2.5-7 4.5 14 2.5-7H21"/>',
-    bell: '<path d="M6 9a6 6 0 0 1 12 0c0 5 2 6.5 2 6.5H4S6 14 6 9z"/><path d="M10 19a2.2 2.2 0 0 0 4 0"/>',
   };
 
   function icon(name) {
@@ -229,29 +246,25 @@
     return data || { ok: false, message: "Empty response from CouchHop." };
   }
 
-  /* ------------------------------------------------------------------ toasts */
-  const TOAST_ICON = { info: "info", ok: "check", warn: "alert", error: "alert" };
-
+  /* ------------------------------------------------------------------ native popup relay */
+  // Action results (and errors) are relayed to the CouchHop desktop process,
+  // which shows them through the same animated bottom-right native popup
+  // layer OpenHop-style instead of in-page toasts.
   function toast(message, tone = "info", timeout) {
-    const stack = $("#toast-stack");
-    if (!stack || !message) return;
+    const text = String(message || "").trim();
+    if (!text) return;
     const kind = ["info", "ok", "warn", "error"].includes(tone) ? tone : "info";
-    const el = document.createElement("div");
-    el.className = `toast ${kind}`;
-    el.setAttribute("role", kind === "error" || kind === "warn" ? "alert" : "status");
-    const iconEl = document.createElement("span");
-    iconEl.className = "toast-icon";
-    iconEl.innerHTML = icon(TOAST_ICON[kind]);
-    const text = document.createElement("span");
-    text.textContent = String(message);
-    el.append(iconEl, text);
-    stack.appendChild(el);
-    while (stack.children.length > 5) stack.firstElementChild.remove();
-    const ms = timeout || (kind === "error" ? 8000 : kind === "warn" ? 6500 : 4500);
-    setTimeout(() => {
-      el.classList.add("leaving");
-      setTimeout(() => el.remove(), 220);
-    }, ms);
+    const now = Date.now();
+    const key = `${kind}:${text}`;
+    if (key === toastState.lastKey && now - toastState.lastAt < 1500) return;
+    toastState.lastKey = key;
+    toastState.lastAt = now;
+    const request = { message: text, tone: kind };
+    if (timeout) request.timeout = Number(timeout);
+    try {
+      const pending = api("/api/notify", request);
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    } catch (_err) { /* ignore */ }
   }
 
   function syncBusyClass() {
@@ -337,13 +350,6 @@
   }
 
   /* ------------------------------------------------------------------ derived helpers */
-  function setPill(el, tone, text) {
-    if (!el) return;
-    el.className = `pill pill-${tone}`;
-    const label = el.querySelector(".pill-text");
-    if (label) label.textContent = text;
-  }
-
   function wiringInfo(wiring) {
     if (wiring?.wired_to_couchhop) return { tone: "ok", text: "Wired" };
     if (wiring?.foreign_proxy) return { tone: "warn", text: "Other proxy" };
@@ -390,82 +396,6 @@
     return `Last probe: ${v} · ${fmtAgo(lp.at)}`;
   }
 
-  function notificationCategory(category) {
-    const map = {
-      limit: { label: "Limit", icon: "alert" },
-      recovery: { label: "Recovery", icon: "sparkles" },
-      probe: { label: "Probe", icon: "activity" },
-      egress: { label: "Egress", icon: "hop" },
-      protection: { label: "Protection", icon: "shield" },
-      system: { label: "System", icon: "server" },
-    };
-    return map[category] || { label: category ? String(category) : "Notice", icon: "info" };
-  }
-
-  function notificationFingerprint(items) {
-    return `${notify.filter}|` + items.map((i) => `${i.id}:${i.read ? 1 : 0}`).join(",");
-  }
-
-  function syncBell(data) {
-    const n = data?.notifications || {};
-    const unread = Number(n.unread) || 0;
-    const total = Number(n.total) || 0;
-    const enabled = n.enabled !== false;
-    const bell = $("#btn-notifications");
-    const badge = $("#bell-badge");
-    if (badge) {
-      badge.textContent = unread > 99 ? "99+" : String(unread);
-      badge.classList.toggle("hidden", unread <= 0);
-    }
-    if (bell) {
-      bell.classList.toggle("has-unread", unread > 0);
-      bell.classList.toggle("is-muted", !enabled);
-      bell.setAttribute("aria-label", unread > 0 ? `Notifications, ${unread} unread` : "Notifications");
-      bell.title = !enabled
-        ? "Notifications are turned off in Settings"
-        : unread > 0
-          ? `${unread} unread notification${unread === 1 ? "" : "s"} · ${total} total`
-          : total
-            ? `Notifications · ${total} recent`
-            : "Notifications";
-    }
-    document.title = unread > 0 ? `(${unread > 99 ? "99+" : unread}) ${BASE_TITLE}` : BASE_TITLE;
-  }
-
-  function syncNotifications(data) {
-    const n = data?.notifications || {};
-    const items = Array.isArray(n.items) ? n.items : [];
-    const ids = items.map((i) => String(i.id));
-    const maxId = items.reduce((m, i) => Math.max(m, Number(i.id) || 0), 0);
-    if (!notify.ready) {
-      notify.ready = true;
-      notify.seen = new Set(ids);
-      notify.maxId = maxId;
-      return;
-    }
-    if (maxId < notify.maxId) {
-      // The backend restarted and notification ids start over; re-seed quietly.
-      notify.seen = new Set(ids);
-      notify.maxId = maxId;
-      if (modal.kind === "notifications") renderNotificationsModal();
-      return;
-    }
-    const fresh = items.filter((i) => !notify.seen.has(String(i.id)));
-    if (!fresh.length) return;
-    for (const item of fresh) notify.seen.add(String(item.id));
-    notify.maxId = Math.max(notify.maxId, maxId);
-    const toToast = fresh.filter((i) => !i.read).slice(0, 3);
-    for (const item of toToast) {
-      const tone = ["info", "ok", "warn", "error"].includes(item.tone) ? item.tone : "info";
-      toast(String(item.message || item.title || "CouchHop notification"), tone, tone === "error" ? 8000 : 6000);
-    }
-    if (fresh.length > toToast.length) {
-      const extra = fresh.length - toToast.length;
-      toast(`+${extra} more notification${extra === 1 ? "" : "s"} in the bell menu.`, "info", 4500);
-    }
-    if (modal.kind === "notifications") renderNotificationsModal();
-  }
-
   /* ------------------------------------------------------------------ render */
   function showPanels() {
     $("#overview-panel")?.classList.remove("hidden");
@@ -489,7 +419,6 @@
       scrolls[key] = el.scrollTop;
     });
     renderTopbar(data);
-    syncNotifications(data);
     renderOverview(data);
     renderProtection(data);
     renderGuard(data);
@@ -510,7 +439,6 @@
     const heroBody = $("#overview-hero-body");
     const facts = $("#overview-facts");
     const actions = $("#overview-actions");
-    const controls = $("#overview-controls");
     const recent = $("#overview-recent");
     if (!hero || !heroBody) return;
 
@@ -596,11 +524,12 @@
     const routeTone = on && wired ? "ok" : "warn";
     const sessionsTone = blocked > 0 ? "warn" : "ok";
 
+    const heroIcon = tone === "ok" ? "shield" : tone === "idle" ? "power" : "alert";
     hero.className = `overview-hero ov-hero-${tone}`;
     heroBody.innerHTML = `
       <div class="ov-hero-main">
+        <div class="ov-hero-mark" aria-hidden="true">${icon(heroIcon)}</div>
         <div class="ov-hero-copy">
-          <div class="ov-kicker">OpenCode protection</div>
           <h1 class="ov-hero-title">${esc(title)}</h1>
           <p class="ov-hero-sub">${esc(sub)}</p>
         </div>
@@ -652,111 +581,62 @@
         </button>`;
     }
 
-    if (controls) {
-      controls.innerHTML = `
-        <div class="ov-card-head">
-          <div>
-            <div class="ov-card-title">Protection essentials</div>
-            <div class="ov-card-sub">The switches that run day to day.</div>
-          </div>
-        </div>
-        <div class="setting-row setting-row-main">
-          <div class="setting-copy">
-            <div class="setting-title">Protection</div>
-            <div class="setting-desc">${esc(on ? (wired ? `Routing OpenCode through ${lane}.` : "Protection is on, but OpenCode still needs wiring.") : "Paused — OpenCode uses its normal connection.")}</div>
-          </div>
-          <button class="switch" type="button" role="switch" aria-checked="${on}" aria-label="Toggle protection" data-action="toggle-protection"></button>
-        </div>
-        ${settingRow("auto_resume", "Auto recovery", "Retry the old chat, then continue fresh automatically.", settings.auto_resume)}
-        ${settingRow("probe_before_resume", "Probe first", "Test a throwaway probe chat before touching real chats.", settings.probe_before_resume)}
-        ${settingRow("auto_hop_idle", "Auto-hop", "Rotate WARP or Tor when the current IP is spent.", settings.auto_hop_idle)}`;
-    }
-
     if (recent) {
       const events = Array.isArray(data.events) ? [...data.events].reverse() : [];
-      const n = data.notifications || {};
-      const unread = Number(n.unread) || 0;
-      const slice = events.slice(0, 40);
+      const slice = events.slice(0, 80);
       const rows = slice.map((ev) => {
         const level = ["info", "ok", "warn", "error", "debug"].includes(ev.level) ? ev.level : "info";
         return `<div class="ov-feed-row event-${level}">
           <span class="event-dot"></span>
-          <div class="ov-feed-msg"><span class="kind">${esc(ev.kind || "app")}</span>${esc(ev.message || "")}</div>
+          <div class="ov-feed-msg">${esc(ev.message || "")}</div>
           <span class="ov-feed-time">${esc(fmtTime(ev.ts))}</span>
         </div>`;
       }).join("");
       recent.innerHTML = `
         <div class="ov-card-head">
-          <div>
-            <div class="ov-card-title">Recent activity</div>
-            <div class="ov-card-sub">${events.length} event${events.length === 1 ? "" : "s"} kept locally · ${unread} unread alert${unread === 1 ? "" : "s"}</div>
-          </div>
+          <div class="ov-card-title">Recent activity</div>
+          <div class="ov-card-sub">${esc(probeSummary(data.last_probe))}</div>
         </div>
         ${slice.length
           ? `<div class="ov-feed">${rows}</div>`
-          : `<div class="ov-empty">${icon("activity")}<span>No activity yet. Hops, probes and recoveries will appear here as CouchHop works.</span></div>`}
-        <div class="ov-recent-foot">
-          <span class="ov-recent-note">${esc(probeSummary(data.last_probe))}</span>
-        </div>`;
+          : `<div class="ov-empty">${icon("activity")}<span>No activity yet. Hops, probes and recoveries will appear here as CouchHop works.</span></div>`}`;
     }
   }
 
   function renderTopbar(data) {
-    const protPill = $("#pill-protection");
-    const wirePill = $("#pill-wiring");
     const rail = $("#topbar-rail");
+    if (!rail) return;
     if (!state.connected) {
-      setPill(protPill, "bad", "Offline");
-      setPill(wirePill, "dim", "No link");
-      if (rail) {
-        rail.innerHTML = `<div class="rail-item rail-offline"><span class="live-beacon bad"></span><span class="rail-v">Backend unreachable</span></div>`;
-        rail.classList.add("is-offline");
-      }
+      rail.innerHTML = `<div class="rail-item rail-offline"><span class="live-beacon bad"></span><span class="rail-v">Backend unreachable</span></div>`;
+      rail.classList.add("is-offline");
       return;
     }
-    if (rail) rail.classList.remove("is-offline");
-    syncBell(data);
-    const on = Boolean(data.app.protection);
-    setPill(protPill, on ? "ok" : "dim", on ? "On" : "Paused");
-    if (protPill) protPill.title = on ? "Protection is on" : "Protection is paused";
-    const wi = wiringInfo(data.opencode.wiring);
-    setPill(wirePill, wi.tone, wi.text);
-    if (wirePill) {
-      wirePill.title = data.opencode.wiring.wired_to_couchhop
-        ? `OpenCode is routed through ${data.opencode.wiring.proxy_url || "CouchHop"}`
-        : data.opencode.wiring.foreign_proxy
-          ? `OpenCode is using another proxy: ${data.opencode.wiring.proxy_url || "unknown"}`
-          : data.opencode.wiring.exists
-            ? "OpenCode service.json has no proxy configuration"
-            : "OpenCode service.json was not found";
-    }
-    if (rail) {
-      const gi = guardInfo(data.guard || {});
-      const blocked = Number(data.stats?.blocked_count) || 0;
-      const requests = Number(data.proxy?.total) || 0;
-      const lane = data.egress?.label || laneShort(data.egress?.active || "");
-      const guardBeacon = gi.tone === "ok" ? "" : gi.tone === "warn" ? "warn" : gi.tone === "bad" ? "bad" : "dim";
-      rail.innerHTML = `
-        <div class="rail-item" title="Guard state">
-          <span class="rail-k"><span class="live-beacon ${guardBeacon}"></span>Guard</span>
-          <span class="rail-v ${gi.tone === "ok" ? "ok" : gi.tone === "warn" ? "warn" : ""}">${esc(gi.label)}</span>
-        </div>
-        <span class="rail-div" aria-hidden="true"></span>
-        <div class="rail-item" title="Blocked session queue">
-          <span class="rail-k">Queue</span>
-          <span class="rail-v ${blocked ? "warn" : "ok"}">${blocked} blocked</span>
-        </div>
-        <span class="rail-div" aria-hidden="true"></span>
-        <div class="rail-item" title="Local proxy traffic">
-          <span class="rail-k">Proxy</span>
-          <span class="rail-v mono">${esc(requests)} req</span>
-        </div>
-        <span class="rail-div" aria-hidden="true"></span>
-        <div class="rail-item rail-lane" title="Active egress lane">
-          <span class="rail-k">Lane</span>
-          <span class="rail-v">${esc(lane)}</span>
-        </div>`;
-    }
+    rail.classList.remove("is-offline");
+    const gi = guardInfo(data.guard || {});
+    const blocked = Number(data.stats?.blocked_count) || 0;
+    const requests = Number(data.proxy?.total) || 0;
+    const lane = data.egress?.label || laneShort(data.egress?.active || "");
+    const guardBeacon = gi.tone === "ok" ? "" : gi.tone === "warn" ? "warn" : gi.tone === "bad" ? "bad" : "dim";
+    rail.innerHTML = `
+      <div class="rail-item" title="Guard state">
+        <span class="rail-k"><span class="live-beacon ${guardBeacon}"></span>Guard</span>
+        <span class="rail-v ${gi.tone === "ok" ? "ok" : gi.tone === "warn" ? "warn" : ""}">${esc(gi.label)}</span>
+      </div>
+      <span class="rail-div" aria-hidden="true"></span>
+      <div class="rail-item" title="Blocked session queue">
+        <span class="rail-k">Queue</span>
+        <span class="rail-v ${blocked ? "warn" : "ok"}">${blocked} blocked</span>
+      </div>
+      <span class="rail-div" aria-hidden="true"></span>
+      <div class="rail-item" title="Local proxy traffic">
+        <span class="rail-k">Proxy</span>
+        <span class="rail-v mono">${esc(requests)} req</span>
+      </div>
+      <span class="rail-div" aria-hidden="true"></span>
+      <div class="rail-item rail-lane" title="Active egress lane">
+        <span class="rail-k">Lane</span>
+        <span class="rail-v">${esc(lane)}</span>
+      </div>`;
   }
 
   function renderProtection(data) {
@@ -1468,129 +1348,6 @@
   }
 
   /* ------------------------------------------------------------------ modals */
-  function renderNotificationsModal() {
-    const host = $("#notify-modal-body");
-    if (!host || !state.data) return;
-    const n = state.data.notifications || {};
-    const items = Array.isArray(n.items) ? n.items : [];
-    const unread = Number(n.unread) || 0;
-    const cats = {};
-    items.forEach((item) => {
-      const c = String(item.category || "system");
-      cats[c] = (cats[c] || 0) + 1;
-    });
-    if (!NOTIFY_FILTERS.some(([id]) => id === notify.filter)) notify.filter = "all";
-    const filtered = items.filter((item) => {
-      if (notify.filter === "all") return true;
-      if (notify.filter === "unread") return !item.read;
-      return String(item.category || "system") === notify.filter;
-    });
-    const chips = NOTIFY_FILTERS.map(([id, label]) => {
-      const count = id === "all" ? items.length : id === "unread" ? unread : (cats[id] || 0);
-      const disabled = id !== "all" && id !== "unread" && count === 0 ? "disabled" : "";
-      return `<button class="notify-chip ${notify.filter === id ? "active" : ""}" type="button" data-action="notify-filter" data-filter="${esc(id)}" aria-pressed="${notify.filter === id}" ${disabled}>${esc(label)}${count ? `<span class="chip-count">${esc(count)}</span>` : ""}</button>`;
-    }).join("");
-    const rows = filtered.map((item) => {
-      const meta = notificationCategory(item.category);
-      const tone = ["info", "ok", "warn", "error"].includes(item.tone) ? item.tone : "info";
-      return `<button class="notify-item tone-${tone}${item.read ? "" : " unread"}" type="button" data-action="notify-read" data-id="${esc(item.id)}" title="${item.read ? "Read" : "Click to mark read"}">
-        <span class="notify-icon">${icon(meta.icon)}</span>
-        <span class="notify-copy">
-          <span class="notify-top">
-            <span class="notify-title">${esc(item.title || meta.label)}</span>
-            <span class="notify-time">${esc(fmtAgo(item.ts))}</span>
-          </span>
-          <span class="notify-msg">${esc(item.message || "")}</span>
-          <span class="notify-meta">
-            <span class="notify-cat">${esc(meta.label)}</span>
-            ${item.native ? `<span class="notify-native">${icon("bell")} Tray alert</span>` : ""}
-          </span>
-        </span>
-        ${item.read ? "" : '<span class="notify-unread-dot" aria-label="Unread"></span>'}
-      </button>`;
-    }).join("");
-    const notes = [];
-    if (n.enabled === false) {
-      notes.push(`<div class="modal-note warn"><strong>Notifications are off.</strong> Turn them on in Settings → Background &amp; notifications.</div>`);
-    } else if (n.native === false) {
-      notes.push(`<div class="modal-note">Tray balloons are not available in this session. New alerts still appear here and as in-app toasts while the window is open.</div>`);
-    }
-    const emptyText = items.length
-      ? (notify.filter === "unread" ? "You are all caught up." : "Nothing in this category yet.")
-      : "CouchHop will announce free limits, egress hops, quota probes, and recovery actions here.";
-    host.innerHTML = `
-      <div class="notify-toolbar">
-        <div class="notify-chips" role="group" aria-label="Filter notifications">${chips}</div>
-        <div class="notify-tools">
-          <button class="btn btn-ghost btn-sm" type="button" data-action="notify-read-all" ${unread ? "" : "disabled"}>${icon("check")} Mark all read</button>
-          <button class="btn btn-ghost btn-sm" type="button" data-action="notify-clear" ${items.length ? "" : "disabled"}>${icon("trash")} Clear all</button>
-        </div>
-      </div>
-      ${notes.join("")}
-      ${filtered.length ? `<div class="notify-list">${rows}</div>` : `<div class="notify-empty">${icon("bell")}<div class="notify-empty-title">${esc(emptyText)}</div></div>`}
-      <div class="modal-actions notify-foot">
-        <span class="notify-count">${items.length} kept locally · ${unread} unread</span>
-        <span class="spacer"></span>
-        <button class="btn btn-primary btn-sm" type="button" data-action="close-modal">${icon("check")} Done</button>
-      </div>`;
-    notify.fingerprint = notificationFingerprint(items);
-  }
-
-  function openNotificationsModal() {
-    if (!state.data) return;
-    openModal(modalShell({
-      title: "Notifications",
-      sub: "Free limits, egress hops, quota probes, and recovery actions as they happen.",
-      body: `<div id="notify-modal-body"></div>`,
-    }), { kind: "notifications", focus: ".modal-close" });
-    renderNotificationsModal();
-  }
-
-  async function markNotificationsRead({ ids = null, all = false } = {}) {
-    const data = state.data;
-    if (!data) return;
-    const snap = data.notifications || (data.notifications = {});
-    const items = Array.isArray(snap.items) ? snap.items : [];
-    const wanted = new Set((ids || []).map(String));
-    let changed = 0;
-    for (const item of items) {
-      if (!item.read && (all || wanted.has(String(item.id)))) {
-        item.read = true;
-        changed += 1;
-      }
-    }
-    if (!changed) return;
-    snap.unread = Math.max(0, (Number(snap.unread) || 0) - changed);
-    syncBell(data);
-    if (modal.kind === "notifications") renderNotificationsModal();
-    try {
-      const res = await api("/api/notifications/read", all ? { all: true } : { ids: ids || [] });
-      if (state.data && res && res.notifications) state.data.notifications = res.notifications;
-    } catch (err) {
-      toast(err.message || String(err), "error");
-    } finally {
-      if (state.data) syncBell(state.data);
-      if (modal.kind === "notifications") renderNotificationsModal();
-    }
-  }
-
-  async function clearNotifications() {
-    const data = state.data;
-    if (!data) return;
-    data.notifications = { ...(data.notifications || {}), items: [], unread: 0, total: 0 };
-    syncBell(data);
-    if (modal.kind === "notifications") renderNotificationsModal();
-    try {
-      const res = await api("/api/notifications/clear", {});
-      if (state.data && res && res.notifications) state.data.notifications = res.notifications;
-    } catch (err) {
-      toast(err.message || String(err), "error");
-    } finally {
-      if (state.data) syncBell(state.data);
-      if (modal.kind === "notifications") renderNotificationsModal();
-    }
-  }
-
   function maybeOpenPendingSettings() {
     if (!pendingSettings || !state.data) return;
     pendingSettings = false;
@@ -1618,7 +1375,7 @@
     const backgroundRows = [
       ["start_on_login", "Start with Windows", "Launch CouchHop in the background when you sign in."],
       ["run_in_background", "Keep running in the background", "Closing the window hides CouchHop to the tray so proxy and recovery keep working."],
-      ["notifications_enabled", "Notifications", "Announce free limits, egress hops, probes, and recovery actions with tray balloons and toasts."],
+      ["notifications_enabled", "Desktop popups", "Announce free limits, hops, progress, and recovery with animated popups and a ding on a fresh WARP address."],
     ].map(([key, title, desc]) => `<div class="check-row">
       <div class="check-copy"><div class="check-title">${esc(title)}</div><div class="check-desc">${esc(desc)}</div></div>
       <button class="switch" type="button" role="switch" aria-checked="${Boolean(s[key])}" aria-label="${esc(title)}" data-action="modal-setting" data-setting="${esc(key)}"></button>
@@ -1627,7 +1384,7 @@
     const desktop = data.app.desktop || {};
     const startup = data.app.startup || {};
     const statusItems = [];
-    if (desktop.tray) statusItems.push(`<span class="setting-status-item ok">${icon("bell")} Tray active</span>`);
+    if (desktop.tray) statusItems.push(`<span class="setting-status-item ok">${icon("desktop")} Tray active</span>`);
     if (desktop.background) statusItems.push(`<span class="setting-status-item ok">${icon("desktop")} Running in background</span>`);
     else if (desktop.window) statusItems.push(`<span class="setting-status-item">${icon("desktop")} Window open</span>`);
     else if (desktop.mode && desktop.mode !== "headless") statusItems.push(`<span class="setting-status-item dim">${icon("desktop")} Window hidden</span>`);
@@ -1667,7 +1424,7 @@
           <div class="form-section-title">Background &amp; notifications</div>
           ${backgroundRows}
           <div class="setting-status">${statusItems.join("")}</div>
-          <div class="field-hint">Saved changes update the Windows startup entry immediately. Tray balloons and toasts announce free limits, hops, probes, and recovery even while the window is hidden. Open the bell in the header to review recent notifications.</div>
+          <div class="field-hint">Saved changes update the Windows startup entry immediately. Notifications appear as animated popups in the bottom-right corner of your desktop, even while the window is minimized or hidden to the tray.</div>
         </div>
         <div class="form-section">
           <div class="form-section-title">Timing &amp; limits</div>
@@ -2131,20 +1888,6 @@
         applyView(el.dataset.view || "simple", { persist: true, scroll: true });
         return;
       case "settings": openSettingsModal(); return;
-      case "notifications": openNotificationsModal(); return;
-      case "notify-filter":
-        notify.filter = el.dataset.filter || "all";
-        renderNotificationsModal();
-        return;
-      case "notify-read":
-        markNotificationsRead({ ids: [el.dataset.id || ""] });
-        return;
-      case "notify-read-all":
-        markNotificationsRead({ all: true });
-        return;
-      case "notify-clear":
-        clearNotifications();
-        return;
       case "launch": openLaunchModal(); return;
       case "launch-now": {
         const targetName = el.dataset.target === "cli" ? "cli" : "desktop";
@@ -2305,6 +2048,8 @@
       const pending = api.get_window_state();
       if (pending && typeof pending.catch === "function") pending.catch(() => {});
     } catch (_err) { /* ignore */ }
+    // Saved "advanced" view opens with the expanded window size.
+    fitWindowToView(state.view);
     return true;
   }
 
@@ -2424,7 +2169,7 @@
   }
 
   /* ------------------------------------------------------------------ polling */
-  function renderOverviewNotice({ tone = "warn", kicker = "Connection", title, sub = "", detail = "", action = "" }) {
+  function renderOverviewNotice({ tone = "warn", title, sub = "", detail = "", action = "" }) {
     const hero = $("#overview-hero");
     const heroBody = $("#overview-hero-body");
     if (hero && heroBody) {
@@ -2432,7 +2177,6 @@
       heroBody.innerHTML = `
         <div class="ov-hero-main">
           <div class="ov-hero-copy">
-            <div class="ov-kicker">${esc(kicker)}</div>
             <h1 class="ov-hero-title">${esc(title)}</h1>
             <p class="ov-hero-sub">${esc(sub)}</p>
           </div>
@@ -2447,10 +2191,6 @@
   }
 
   function renderOffline(message) {
-    const protPill = $("#pill-protection");
-    const wirePill = $("#pill-wiring");
-    setPill(protPill, "bad", "OFFLINE");
-    setPill(wirePill, "dim", "NO LINK");
     if (state.data && !state.authBlocked) {
       render();
       return;
@@ -2458,7 +2198,6 @@
     const auth = state.authBlocked;
     renderOverviewNotice({
       tone: "warn",
-      kicker: "Connection",
       title: auth ? "Session token expired" : "CouchHop is not reachable",
       sub: auth ? "Reload from the current CouchHop window or URL to reconnect." : "The local control server did not answer. Retrying every few seconds.",
       detail: `${message || "Connection failed."}${auth ? " Each CouchHop start uses a fresh local session token." : ""}`,
@@ -2487,12 +2226,9 @@
 
   function renderShutdown() {
     state.connected = false;
-    setPill($("#pill-protection"), "bad", "Stopped");
-    setPill($("#pill-wiring"), "dim", "Offline");
     document.querySelectorAll(".app-shell button").forEach((btn) => { btn.disabled = true; });
     renderOverviewNotice({
       tone: "idle",
-      kicker: "Session",
       title: "CouchHop has exited",
       sub: "The local proxy, watcher, and guard are off.",
       detail: "OpenCode was restored according to your exit setting. You can close this window. Start CouchHop again from its launcher to resume control.",

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import time
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 from tests.support import TempEnvTestCase, add_session, create_opencode_db, model_json
 
@@ -769,6 +771,89 @@ class HopAndProbeTests(TempEnvTestCase):
         self.assertEqual(st["stats"]["hops_failed"], 1)
         self.assertEqual(st["stats"]["hops_ok"], 1)
         self.assertEqual(len(st["hops"]), 2)
+
+    def test_hop_drives_desktop_popup_lifecycle(self) -> None:
+        events: list[tuple] = []
+
+        class FakePopup:
+            def hop_begin(self, lane: str = "warp") -> bool:
+                events.append(("begin", lane))
+                return True
+
+            def hop_progress(self, fraction=None) -> bool:
+                events.append(("progress", round(float(fraction), 2)))
+                return True
+
+            def hop_finish(self, ok: bool, lane: str = "warp", ip: str = "", detail: str = "") -> bool:
+                events.append(("finish", ok, lane, ip, detail))
+                return True
+
+        self.app.set_popup(FakePopup())
+        st = self.app.state.data
+        st.update(current_ip="203.0.113.1", current_ip_at=time.time(), current_lane="warp", protection=True)
+        self.app.state.save()
+
+        # Success: progress climbs, completion carries the fresh IP.
+        self.ip_results = [{"ok": True, "ip": "203.0.113.2", "warp": "on"}]
+        res = self.app.hop_now(reason="test", manual=False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(
+            events,
+            [
+                ("begin", "warp"),
+                ("progress", 0.12),
+                ("progress", 0.55),
+                ("finish", True, "warp", "203.0.113.2", ""),
+            ],
+        )
+
+        # Rotation failure closes the card with the failure detail.
+        events.clear()
+        self.rotate_result = (False, "WARP rotate failed")
+        res = self.app.hop_now(reason="test", manual=False)
+        self.assertFalse(res["ok"])
+        self.assertEqual(
+            events,
+            [("begin", "warp"), ("progress", 0.12), ("finish", False, "warp", "", "WARP rotate failed")],
+        )
+
+        # Unchanged IP after a retry: card goes through both attempts and fails.
+        events.clear()
+        self.rotate_result = (True, "rotated")
+        self.ip_results = [
+            {"ok": True, "ip": "203.0.113.1", "warp": "on"},
+            {"ok": True, "ip": "203.0.113.1", "warp": "on"},
+        ]
+        with mock.patch("couchhop.app.time.sleep"):
+            res = self.app.hop_now(reason="test", manual=True)
+        self.assertFalse(res["ok"])
+        self.assertEqual(events[0], ("begin", "warp"))
+        self.assertEqual(events[-1][0:3], ("finish", False, "warp"))
+        self.assertIn("spent or unchanged", events[-1][4])
+        self.assertEqual([e[1] for e in events if e[0] == "progress"], [0.12, 0.55, 0.54, 0.85])
+
+        # Turning Desktop popups off suppresses the whole rotation card.
+        events.clear()
+        self.app.settings.update({"notifications_enabled": False})
+        self.ip_results = [{"ok": True, "ip": "203.0.113.2", "warp": "on"}]
+        res = self.app.hop_now(reason="test", manual=False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(events, [])
+        self.app.settings.update({"notifications_enabled": True})
+
+    def test_hop_on_custom_lane_never_opens_popup(self) -> None:
+        called: list[tuple] = []
+        self.app.set_popup(
+            SimpleNamespace(
+                hop_begin=lambda lane: called.append(("begin", lane)),
+                hop_progress=lambda fraction=None: called.append(("progress", fraction)),
+                hop_finish=lambda *a, **k: called.append(("finish", a, k)),
+            )
+        )
+        self.app.settings.update({"custom_proxy": "socks5://127.0.0.1:1080", "lane": "custom"})
+        res = self.app.hop_now(manual=False)
+        self.assertFalse(res["ok"])
+        self.assertEqual(called, [])
 
     def test_run_probe_works_resets_counter_and_stores_last_probe(self) -> None:
         self.app.state.data.update(current_ip="198.51.100.1", current_ip_at=time.time())

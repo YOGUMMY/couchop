@@ -82,6 +82,7 @@ class CouchHopApp:
         self.watcher = OpenCodeWatcher(self)
         self.guard = Guard(self)
         self.notifications = NotificationCenter(self.events, self.settings)
+        self._popup: Any = None
         self._desktop_controller: Any = None
         self._desktop_mode = "headless"
         self.started_at = time.time()
@@ -459,6 +460,64 @@ class CouchHopApp:
     def set_notifier(self, fn: Any) -> None:
         self.notifications.set_notifier(fn if callable(fn) else None)
 
+    def set_popup(self, popup: Any) -> None:
+        self._popup = popup if popup is not None else None
+
+    def desktop_popups_enabled(self) -> bool:
+        try:
+            return bool(self.settings.get("notifications_enabled", True))
+        except Exception:
+            return True
+
+    def notify_desktop(self, message: str, tone: str = "info") -> dict[str, Any]:
+        """Show a one-off desktop popup for a client action result."""
+        text = str(message or "").strip()
+        if not text:
+            return {"ok": False, "message": "Message is required."}
+        if not self.desktop_popups_enabled():
+            return {"ok": False, "message": "Desktop popups are disabled."}
+        clean = str(tone or "info").strip().lower()
+        if clean not in ("info", "ok", "warn", "error"):
+            clean = "info"
+        popup = self._popup
+        if popup is None:
+            return {"ok": False, "message": "Desktop popups are not running."}
+        titles = {"ok": "Done", "warn": "Heads up", "error": "Something went wrong", "info": "CouchHop"}
+        try:
+            shown = bool(popup.notify(titles[clean], text, clean))
+        except Exception:
+            shown = False
+        if not shown:
+            return {"ok": False, "message": "Desktop popup could not be queued."}
+        return {"ok": True, "message": "Popup queued."}
+
+    def _popup_begin(self, lane: str) -> None:
+        popup = self._popup
+        if popup is None or not self.desktop_popups_enabled():
+            return
+        try:
+            popup.hop_begin(lane)
+        except Exception:
+            pass
+
+    def _popup_progress(self, fraction: float) -> None:
+        popup = self._popup
+        if popup is None or not self.desktop_popups_enabled():
+            return
+        try:
+            popup.hop_progress(fraction)
+        except Exception:
+            pass
+
+    def _popup_finish(self, ok: bool, lane: str, ip: str = "", detail: str = "") -> None:
+        popup = self._popup
+        if popup is None or not self.desktop_popups_enabled():
+            return
+        try:
+            popup.hop_finish(ok, lane=lane, ip=ip, detail=detail)
+        except Exception:
+            pass
+
     def set_desktop(self, controller: Any, mode: str | None = None) -> None:
         self._desktop_controller = controller
         if controller is None:
@@ -707,7 +766,9 @@ class CouchHopApp:
             old_ip = str(self.state.data.get("current_ip") or "")
         attempts = 2 if manual else 1
         last_hop: dict[str, Any] | None = None
+        self._popup_begin(lane)
         for attempt in range(attempts):
+            self._popup_progress(0.12 + attempt * 0.42)
             self.events.emit("info", "egress", f"Hopping egress via {LANE_LABELS.get(lane, lane)}" + (" (retry)…" if attempt else "…"))
             ok, detail = self.egress.rotate(lane)
             if not ok:
@@ -716,7 +777,9 @@ class CouchHopApp:
                     self.state.data["last_error"] = detail
                     self.state.save()
                 self.events.emit("error", "egress", f"Hop failed: {detail}")
+                self._popup_finish(False, lane, detail=detail)
                 return {"ok": False, "message": detail}
+            self._popup_progress(0.55 + attempt * 0.3)
             info = self.refresh_ip(force=True)
             if not info.get("ok"):
                 detail2 = f"Egress rotated, but the new IP could not be verified: {info.get('error') or 'unknown error'}"
@@ -725,6 +788,7 @@ class CouchHopApp:
                     self.state.data["last_error"] = detail2
                     self.state.save()
                 self.events.emit("warn", "egress", detail2)
+                self._popup_finish(False, lane, detail=detail2)
                 return {"ok": False, "message": detail2}
             new_ip = str(info.get("ip") or "")
             same = bool(old_ip and new_ip == old_ip)
@@ -772,6 +836,7 @@ class CouchHopApp:
                     extra.append(str(info["loc"]))
                 suffix = f" ({' · '.join(extra)})" if extra else ""
                 self.events.emit("ok", "egress", f"Egress hopped: {old_ip or '—'} → {new_ip}{suffix}")
+                self._popup_finish(True, lane, ip=new_ip)
                 self.wake_guard()
                 return {"ok": True, "message": f"New egress IP: {new_ip}", "from_ip": old_ip, "to_ip": new_ip, "hop": hop}
             if same:
@@ -781,6 +846,7 @@ class CouchHopApp:
             if attempt + 1 < attempts:
                 time.sleep(1.0)
         msg = "Hop produced a spent or unchanged IP. Try again, or switch lanes."
+        self._popup_finish(False, lane, detail=msg)
         return {"ok": False, "message": msg, "from_ip": old_ip, "to_ip": (last_hop or {}).get("to_ip", ""), "hop": last_hop}
 
     # ------------------------------------------------------------------ quota probe

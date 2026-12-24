@@ -353,6 +353,72 @@ class ServerTests(TempEnvTestCase):
         self.assertFalse(other.running)
         self.assertEqual(other.host, "127.0.0.1")
 
+    # ------------------------------------------------------------------ /api/notify
+    def test_notify_endpoint_dispatches_to_desktop_popup(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def fake_notify(message: str, tone: str = "info"):
+            calls.append((message, tone))
+            return {"ok": True, "message": "Popup queued."}
+
+        self.app.notify_desktop = fake_notify  # type: ignore[method-assign]
+        status, _, data, _ = self._json(
+            "POST",
+            "/api/notify",
+            {"message": "  Moved the chat to a fresh session.  ", "tone": "OK"},
+            origin=self.origin,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(data, {"ok": True, "message": "Popup queued."})
+        self.assertEqual(calls, [("Moved the chat to a fresh session.", "ok")])
+
+        # Unknown tones fall back to info; missing/blank message is rejected.
+        status, _, data, _ = self._json("POST", "/api/notify", {"message": "Hello", "tone": "loud"}, origin=self.origin)
+        self.assertEqual(status, 200)
+        self.assertEqual(calls[-1], ("Hello", "info"))
+
+        for body in ({}, {"message": "   "}, {"message": None}):
+            status, _, data, _ = self._json("POST", "/api/notify", body, origin=self.origin)
+            self.assertEqual(status, 200)
+            self.assertFalse(data["ok"])
+            self.assertIn("Message is required", data["message"])
+        self.assertEqual(len(calls), 2)
+
+        # Cross-origin and unauthenticated POSTs never reach the popup layer.
+        status, _, _data, _ = self._json(
+            "POST", "/api/notify", {"message": "bad origin"}, origin="http://evil.example"
+        )
+        self.assertEqual(status, 403)
+        status, _, _data, _ = self._json(
+            "POST", "/api/notify", {"message": "no token"}, origin=self.origin, token="wrong"
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(len(calls), 2)
+
+    def test_notify_endpoint_truncates_long_messages(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def fake_notify(message: str, tone: str = "info"):
+            calls.append((message, tone))
+            return {"ok": True, "message": "Popup queued."}
+
+        self.app.notify_desktop = fake_notify  # type: ignore[method-assign]
+        long_text = "x" * 600
+        status, _, data, _ = self._json("POST", "/api/notify", {"message": long_text}, origin=self.origin)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        sent, tone = calls[0]
+        self.assertEqual(len(sent), 399)
+        self.assertTrue(sent.endswith("\u2026"))
+        self.assertEqual(tone, "info")
+
+    def test_desktop_popup_route_reports_unavailable_notifier(self) -> None:
+        self.app.set_popup(None)
+        status, _, data, _ = self._json("POST", "/api/notify", {"message": "Hello"}, origin=self.origin)
+        self.assertEqual(status, 200)
+        self.assertFalse(data["ok"])
+        self.assertIn("Desktop popups", data["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -53,6 +53,43 @@ class FakeTray:
         return self.notify_ok
 
 
+class FakePopup:
+    def __init__(self, *, start_ok: bool = True) -> None:
+        self.start_ok = start_ok
+        self.kwargs: dict[str, object] = {}
+        self.started = 0
+        self.stopped = 0
+        self.alive = False
+        self.notices: list[tuple[str, str, str]] = []
+        self.hop_events: list[tuple] = []
+
+    def start(self) -> bool:
+        self.started += 1
+        if self.start_ok:
+            self.alive = True
+        return self.start_ok
+
+    def stop(self) -> None:
+        self.stopped += 1
+        self.alive = False
+
+    def notify(self, title: str, message: str, tone: str = "info") -> bool:
+        self.notices.append((title, message, tone))
+        return self.alive
+
+    def hop_begin(self, lane: str = "warp") -> bool:
+        self.hop_events.append(("begin", lane))
+        return self.alive
+
+    def hop_progress(self, fraction=None) -> bool:
+        self.hop_events.append(("progress", fraction))
+        return self.alive
+
+    def hop_finish(self, ok: bool, lane: str = "warp", ip: str = "", detail: str = "") -> bool:
+        self.hop_events.append(("finish", ok, lane, ip, detail))
+        return self.alive
+
+
 class FakeWindow:
     def __init__(self) -> None:
         self.hidden = 0
@@ -92,11 +129,15 @@ class FakeApp:
         base.update(settings)
         self.settings = FakeSettings(base)
         self.notifier = None
+        self.popup = None
         self.shutdown = False
         self._event = threading.Event()
 
     def set_notifier(self, fn) -> None:
         self.notifier = fn
+
+    def set_popup(self, popup) -> None:
+        self.popup = popup
 
     def request_shutdown(self) -> None:
         self.shutdown = True
@@ -116,8 +157,8 @@ def wait_until(predicate, timeout: float = 2.0) -> bool:
 
 
 class DesktopTests(unittest.TestCase):
-    def test_version_is_2_5_0(self) -> None:
-        self.assertEqual(__version__, "2.5.0")
+    def test_version_is_2_6_0(self) -> None:
+        self.assertEqual(__version__, "2.6.0")
 
     def test_custom_window_chrome_is_rounded_and_has_no_maximize(self) -> None:
         html = (WEB / "index.html").read_text(encoding="utf-8")
@@ -140,7 +181,7 @@ class DesktopTests(unittest.TestCase):
         public_bridge = sorted(name for name in vars(desktop.WindowChromeBridge) if not name.startswith("_"))
         self.assertEqual(
             public_bridge,
-            ["begin_drag", "begin_resize", "close_window", "get_window_state", "minimize_window"],
+            ["begin_drag", "begin_resize", "close_window", "get_window_state", "minimize_window", "set_window_size"],
         )
 
         # Rounded corners are owned by Windows 11's native DWM compositor:
@@ -179,18 +220,28 @@ class DesktopTests(unittest.TestCase):
         # In-page brand is hidden when the desktop title bar is active.
         self.assertIn("body.has-titlebar .brand { display: none; }", css)
         self.assertIn('class="titlebar-brand"', html)
-        self.assertIn("OPENCODE CONTROL CENTER", html)
+        self.assertIn('<span class="titlebar-name">CouchHop</span>', html)
+        self.assertIn('<span class="titlebar-sub">for OpenCode</span>', html)
+        self.assertIn("OpenCode Control Center", html)
 
-        # Status pills, view switch, settings and bell dock into the hero.
+        # View switch and settings dock into the compact hero; Advanced grows.
         self.assertIn('id="overview-hero-body"', html)
         self.assertIn('id="overview-hero-dock"', html)
+        self.assertIn('id="overview-facts"', html)
+        self.assertIn('id="overview-actions"', html)
         self.assertIn('class="overview-extra"', html)
+        self.assertIn('id="overview-recent"', html)
+        self.assertIn('class="topbar-rail"', html)
+        self.assertIn('id="btn-settings"', html)
+        self.assertIn('class="view-switch"', html)
         self.assertNotIn('id="overview-bell-slot"', html)
         self.assertNotIn("overview-bottom", html)
         self.assertIn("overview-hero-dock", js)
         self.assertIn("overview-hero-body", js)
         self.assertIn("syncOverviewLayout", js)
-        self.assertIn("for (const el of [...items, bell])", js)
+        self.assertIn("for (const el of items)", js)
+        self.assertIn("set_window_size", js)
+        self.assertIn("VIEW_SIZES", js)
         self.assertIn('body.has-titlebar[data-view="simple"] .topbar { display: none; }', css)
         self.assertIn(".ov-hero-dock", css)
         self.assertNotIn(".overview-bell-slot", css)
@@ -252,41 +303,99 @@ class DesktopTests(unittest.TestCase):
         self.assertIn('data-target="github"', html)
         self.assertNotIn("feather", html.lower())
 
-    def test_ui_has_notifications_bell_and_background_settings(self) -> None:
+    def test_ui_uses_native_popups_and_background_settings(self) -> None:
         html = (WEB / "index.html").read_text(encoding="utf-8")
         js = (WEB / "app.js").read_text(encoding="utf-8")
         css = (WEB / "app.css").read_text(encoding="utf-8")
+        popup_py = (SRC / "couchhop" / "popup.py").read_text(encoding="utf-8")
 
-        self.assertIn('id="btn-notifications"', html)
-        self.assertIn('data-action="notifications"', html)
-        self.assertIn('id="bell-badge"', html)
-        self.assertIn('class="bell-wrap"', html)
+        # Clickable bell/notification UI is gone; client results relay to native popups.
         for marker in (
-            "notify-modal-body",
-            '"/api/notifications/read"',
-            '"/api/notifications/clear"',
+            'id="overview-hero-dock"',
+            'id="overview-facts"',
+            'id="overview-actions"',
+            'id="overview-recent"',
+            'id="btn-settings"',
+            'data-action="set-view"',
+        ):
+            self.assertIn(marker, html)
+        for gone in (
+            'id="btn-notifications"',
+            'data-action="notifications"',
+            'id="bell-badge"',
+            'class="bell-wrap"',
+            "notification-toast",
+        ):
+            self.assertNotIn(gone, html)
+        for marker in (
+            '"/api/notify"',
+            "function toast(",
+            "Desktop popups",
+            "Background &amp; notifications",
+            "Desktop & startup",
+            "start_on_login",
+            "run_in_background",
+            "notifications_enabled",
+            "window.couchhopOpenSettings",
+            "renderOverview",
+            "openSettingsModal",
+        ):
+            self.assertIn(marker, js)
+        for gone in (
+            "/api/notifications/read",
+            "/api/notifications/clear",
             "openNotificationsModal",
             "renderNotificationsModal",
             "syncBell",
             "syncNotifications",
             "markNotificationsRead",
             "clearNotifications",
-            "window.couchhopOpenSettings",
-            "Background &amp; notifications",
-            "start_on_login",
-            "run_in_background",
-            "notifications_enabled",
-            "Desktop & startup",
+            "toast-stack",
+            "notify-item",
+            "overview-controls",
+            "ov-kicker",
         ):
-            self.assertIn(marker, js)
-        self.assertIn(".bell-wrap", css)
-        self.assertIn(".bell-badge", css)
-        self.assertIn(".notify-item", css)
-        self.assertIn(".notify-chip", css)
-        self.assertIn(".setting-status", css)
-        self.assertIn("--muted: #a39a8b", css)
-        self.assertIn("--bg: #141312", css)
-        # Minimal two-view layout: simple overview by default, advanced on demand.
+            self.assertNotIn(gone, js)
+        for gone in (
+            ".bell-wrap",
+            ".bell-badge",
+            ".bell-btn",
+            ".notify-item",
+            ".notify-chip",
+            ".toast-stack",
+            ".toast {",
+            ".overview-controls",
+            ".ov-kicker",
+        ):
+            self.assertNotIn(gone, css)
+        for marker in (
+            ".ov-hero-dock",
+            ".overview-recent",
+            ".ov-feed-row",
+            ".switch {",
+            "@media (prefers-reduced-motion: reduce)",
+        ):
+            self.assertIn(marker, css)
+        # Warm coffee palette replaces graphite.
+        self.assertIn("--muted: #ad9c88", css)
+        self.assertIn("--bg: #18130f", css)
+        self.assertIn("--accent: #e8a25f", css)
+
+        # Native popup notifier module owns animation, progress and the ding.
+        for marker in (
+            "class PopupNotifier",
+            "def notify(",
+            "def hop_begin(",
+            "def hop_progress(",
+            "def hop_finish(",
+            "def build_ding_wav(",
+            "def play_ding(",
+            "UpdateLayeredWindow",
+        ):
+            self.assertIn(marker, popup_py)
+        self.assertNotIn("Shell_NotifyIcon", popup_py)
+
+        # Minimal two-view layout: compact overview by default, advanced on demand.
         self.assertIn('data-view="simple"', html)
         self.assertIn('id="overview-panel"', html)
         self.assertIn('data-action="set-view"', html)
@@ -677,6 +786,94 @@ class DesktopControllerTests(unittest.TestCase):
         self.assertIsNone(controller.consume_reopen())
         self.assertTrue(controller.consume_show_request())
 
+    def test_notifier_starts_independently_binds_app_and_stops_cleanly(self) -> None:
+        app = FakeApp()
+        created: list[FakePopup] = []
+
+        def popup_factory(**kwargs):
+            popup = FakePopup()
+            popup.kwargs = dict(kwargs)
+            created.append(popup)
+            return popup
+
+        controller = desktop.DesktopController(app, popup_factory=popup_factory, mode="webview")
+        self.assertFalse(controller.notifier_alive)
+        self.assertTrue(controller.start_notifier())
+        self.assertEqual(len(created), 1)
+        p = created[0]
+        self.assertEqual((p.started, p.alive), (1, True))
+        self.assertTrue(callable(p.kwargs["on_click"]))
+        self.assertTrue(controller.notifier_alive)
+        self.assertEqual(app.notifier, p.notify)
+        self.assertIs(app.popup, p)
+
+        # Starting again reuses the live popup while it is alive.
+        self.assertTrue(controller.start_notifier())
+        self.assertEqual(len(created), 1)
+        self.assertEqual(p.started, 1)
+
+        controller.stop_notifier()
+        self.assertEqual((p.stopped, p.alive), (1, False))
+        self.assertFalse(controller.notifier_alive)
+        self.assertIsNone(app.notifier)
+        self.assertIsNone(app.popup)
+        # Stopping twice and starting from empty is harmless.
+        controller.stop_notifier()
+
+    def test_start_notifier_failure_is_reported_and_cleaned_up(self) -> None:
+        app = FakeApp()
+        popups: list[FakePopup] = []
+
+        def failing_factory(**kwargs):
+            popup = FakePopup(start_ok=False)
+            popups.append(popup)
+            return popup
+
+        controller = desktop.DesktopController(app, popup_factory=failing_factory, mode="webview")
+        self.assertFalse(controller.start_notifier())
+        self.assertEqual(len(popups), 1)
+        self.assertEqual((popups[0].started, popups[0].stopped), (1, 1))
+        self.assertFalse(controller.notifier_alive)
+        self.assertIsNone(app.notifier)
+        self.assertIsNone(app.popup)
+
+        class BoomPopup:
+            def start(self):
+                raise RuntimeError("gdi+ unavailable")
+
+            def stop(self):
+                raise RuntimeError("teardown boom")
+
+        controller2 = desktop.DesktopController(app, popup_factory=lambda **kw: BoomPopup(), mode="webview")
+        self.assertFalse(controller2.start_notifier())
+        self.assertFalse(controller2.notifier_alive)
+        controller2.stop_notifier()
+
+        def boom_factory(**kw):
+            raise RuntimeError("no thread")
+
+        controller3 = desktop.DesktopController(app, popup_factory=boom_factory, mode="webview")
+        self.assertFalse(controller3.start_notifier())
+        self.assertFalse(controller3.notifier_alive)
+
+    def test_notifier_supersedes_tray_for_event_alerts(self) -> None:
+        app = FakeApp()
+        popup = FakePopup()
+        controller = desktop.DesktopController(
+            app,
+            tray_factory=lambda **kwargs: FakeTray(),
+            popup_factory=lambda **kwargs: popup,
+            mode="webview",
+        )
+        self.assertTrue(controller.start_tray())
+        self.assertTrue(controller.start_notifier())
+        self.assertEqual(app.notifier, popup.notify)
+        self.assertTrue(app.notifier("Free limit detected", "Limit hit", "warn"))
+        self.assertEqual(popup.notices, [("Free limit detected", "Limit hit", "warn")])
+        controller.stop_notifier()
+        controller.stop_tray()
+        self.assertIsNone(app.notifier)
+
     def test_tray_launch_applies_to_browser_mode_only_when_window_is_absent(self) -> None:
         controller = desktop.DesktopController(FakeApp(), mode="browser")
         launched: list[str] = []
@@ -750,6 +947,61 @@ class AppDesktopWiringTests(TempEnvTestCase):
         self.assertTrue(snap["items"][0]["native"])
         controller.stop_tray()
         self.assertFalse(app.snapshot()["notifications"]["native"])
+
+    def test_app_notify_desktop_titles_and_tones(self) -> None:
+        app = self.make_app(startup_registry=FakeStartupRegistry())
+        self.assertEqual(app.notify_desktop("No popup yet"), {"ok": False, "message": "Desktop popups are not running."})
+
+        popup = FakePopup()
+        popup.start()
+        app.set_popup(popup)
+        cases = [
+            ("Saved the settings.", "info", "CouchHop"),
+            ("Copied the chat ID.", "ok", "Done"),
+            ("WARP is still connecting.", "warn", "Heads up"),
+            ("Could not open the link.", "error", "Something went wrong"),
+            ("Unknown tone falls back.", "LOUD", "CouchHop"),
+        ]
+        for message, tone, title in cases:
+            result = app.notify_desktop(f"  {message}  ", tone)
+            self.assertEqual(result, {"ok": True, "message": "Popup queued."})
+            self.assertEqual(popup.notices[-1], (title, message, tone if tone in ("info", "ok", "warn", "error") else "info"))
+
+        self.assertEqual(app.notify_desktop("   ", "ok"), {"ok": False, "message": "Message is required."})
+
+        app.settings.update({"notifications_enabled": False})
+        self.assertEqual(
+            app.notify_desktop("Quiet please", "ok"),
+            {"ok": False, "message": "Desktop popups are disabled."},
+        )
+        self.assertEqual(len(popup.notices), len(cases))
+        app.settings.update({"notifications_enabled": True})
+
+        popup.alive = False  # notify() returns False once the popup thread is gone
+        self.assertEqual(app.notify_desktop("Gone", "ok"), {"ok": False, "message": "Desktop popup could not be queued."})
+        app.set_popup(None)
+        self.assertEqual(app.notify_desktop("Gone again"), {"ok": False, "message": "Desktop popups are not running."})
+
+    def test_app_notification_center_dispatches_to_popup_notifier(self) -> None:
+        app = self.make_app(startup_registry=FakeStartupRegistry())
+        popup = FakePopup()
+        popup.start()
+        controller = desktop.DesktopController(
+            app,
+            popup_factory=lambda **kwargs: popup,
+            tray_factory=lambda **kwargs: FakeTray(),
+            mode="webview",
+        )
+        self.assertTrue(controller.start_notifier())
+        app.events.emit("warn", "opencode", "Free limit hit in “Chat A” (back around 12:00).")
+        self.assertEqual(
+            popup.notices,
+            [("Free limit detected", "Free limit hit in “Chat A” (back around 12:00).", "warn")],
+        )
+        # Egress hop outcomes are owned by the popup's hop lifecycle, not a second notice.
+        app.events.emit("ok", "egress", "Egress hopped: 198.51.100.1 → 203.0.113.9")
+        self.assertEqual(len(popup.notices), 1)
+        controller.stop_notifier()
 
 
 class MainStartupAndBackgroundTests(unittest.TestCase):

@@ -69,7 +69,8 @@ class RuleMatchingTests(unittest.TestCase):
 
         rule = match_rule("ok", "egress", "Egress hopped: 198.51.100.1 → 203.0.113.9")
         self.assertEqual((rule.category, rule.tone, rule.title), ("egress", "ok", "Egress hopped"))
-        self.assertTrue(rule.native)
+        # Hop outcomes are announced by the popup lifecycle, not a second notice.
+        self.assertFalse(rule.native)
 
         rule = match_rule("warn", "egress", "Hop failed: no response")
         self.assertEqual((rule.title, rule.tone), ("Hop failed", "error"))
@@ -273,26 +274,28 @@ class NotificationCenterTests(unittest.TestCase):
         events.emit("ok", "egress", "Egress hopped: 198.51.100.1 → 203.0.113.9")
         events.emit("ok", "resume", "Resumed “Chat B”.")
         events.emit("ok", "handoff", "Continued “Chat C” in fresh chat “Chat C · continued” (ses_new).")
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 3)
         self.assertEqual(calls[0], ("Free limit detected", "Free limit hit in “Chat A” (back around 12:00).", "warn"))
-        self.assertEqual(calls[1], ("Egress hopped", "Egress hopped: 198.51.100.1 → 203.0.113.9", "ok"))
-        self.assertEqual(calls[2][0], "Old chat resumed")
-        self.assertEqual(calls[3][0], "Continued in a fresh chat")
+        self.assertEqual(calls[1][0], "Old chat resumed")
+        self.assertEqual(calls[2][0], "Continued in a fresh chat")
 
         snap = center.snapshot()
         self.assertTrue(snap["native"])
-        self.assertTrue(all(i["native"] for i in snap["items"]))
         self.assertEqual(snap["total"], 4)
+        by_title = {i["title"]: i for i in snap["items"]}
+        self.assertTrue(by_title["Free limit detected"]["native"])
+        self.assertFalse(by_title["Egress hopped"]["native"])
 
-        # Fifth and sixth native-eligible events inside the 10s window are kept
-        # in history but do not trigger balloons.
+        # Native notices are capped at four per 10s burst window; the fifth
+        # event inside the window is kept in history but does not pop up.
         events.emit("ok", "probe", "Fresh probe answered — this egress has free quota.")
+        self.assertEqual(len(calls), 4)
         events.emit("ok", "protection", "Protection is on. OpenCode is routed through CouchHop.")
         self.assertEqual(len(calls), 4)
         snap = center.snapshot()
         self.assertEqual(snap["total"], 6)
         by_title = {i["title"]: i for i in snap["items"]}
-        self.assertFalse(by_title["Fresh probe answered"]["native"])
+        self.assertTrue(by_title["Fresh probe answered"]["native"])
         self.assertFalse(by_title["Protection is on"]["native"])
 
         # Non-native rules never call the notifier.
