@@ -674,6 +674,8 @@ class OpenCodeClient:
             ]
             for name in token_cols:
                 selects.append(f"{name}" if name in cols else f"0 AS {name}")
+            for name in ("time_busy", "time_idle"):
+                selects.append(name if name in cols else f"0 AS {name}")
             rows = con.execute(
                 f"SELECT {', '.join(selects)} FROM session_v2 ORDER BY time_updated DESC"
             ).fetchall()
@@ -750,6 +752,7 @@ class OpenCodeClient:
                         "total_tokens": row_total,
                         "cost": round(row_cost, 6),
                         "updated": int(row["time_updated"] or 0),
+                        "active": int(row["time_busy"] or 0) > int(row["time_idle"] or 0),
                     }
                 )
             if not has_token_cols:

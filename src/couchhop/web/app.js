@@ -497,7 +497,7 @@
       const rows = usage.chats.slice(0, 8).map((chat) => {
         const rawPct = Math.max(0, num(chat.percent));
         const width = Math.min(100, rawPct).toFixed(1);
-        const isActive = usage.active && chat.id === usage.active.id;
+        const isActive = Boolean(chat.active);
         return `<div class="usage-row${isActive ? " active has-open" : ""}" title="${esc(chat.title || "Untitled chat")} · ${Math.round(rawPct)}% · ${esc(fmtTokens(chat.tokens))} / ${esc(fmtTokens(chat.limit))} tokens">
           <span class="usage-label">${esc(chat.title || "Untitled chat")}</span>
           <span class="usage-val">${Math.round(rawPct)}%</span>
