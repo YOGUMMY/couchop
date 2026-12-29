@@ -1753,6 +1753,20 @@ body[data-view="simple"] .overview-panel {
 .usage-open:hover { background: var(--surface-3); border-color: var(--line-hard); color: var(--accent-hi); }
 .usage-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .usage-open svg { display: block; width: 11px; height: 11px; }
+.usage-open svg rect { opacity: 0.25; animation: usage-grid-pulse 1.5s ease-in-out infinite; }
+.usage-open svg rect:nth-child(1) { animation-delay: 0s; }
+.usage-open svg rect:nth-child(2) { animation-delay: 0.12s; }
+.usage-open svg rect:nth-child(3) { animation-delay: 0.24s; }
+.usage-open svg rect:nth-child(4) { animation-delay: 0.12s; }
+.usage-open svg rect:nth-child(5) { animation-delay: 0.24s; }
+.usage-open svg rect:nth-child(6) { animation-delay: 0.36s; }
+.usage-open svg rect:nth-child(7) { animation-delay: 0.24s; }
+.usage-open svg rect:nth-child(8) { animation-delay: 0.36s; }
+.usage-open svg rect:nth-child(9) { animation-delay: 0.48s; }
+@keyframes usage-grid-pulse {
+  0%, 60%, 100% { opacity: 0.25; }
+  30% { opacity: 1; }
+}
 .usage-dot { display: block; width: 6px; height: 6px; border-radius: 50%; }
 .usage-dot.c-violet, .usage-bar i.c-violet { background: var(--accent); }
 .usage-dot.c-blue, .usage-bar i.c-blue { background: var(--info); }
