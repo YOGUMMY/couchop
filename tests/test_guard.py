@@ -772,59 +772,6 @@ class HopAndProbeTests(TempEnvTestCase):
         self.assertEqual(st["stats"]["hops_ok"], 1)
         self.assertEqual(len(st["hops"]), 2)
 
-    def test_hop_chime_only_on_verified_fresh_ip(self) -> None:
-        st = self.app.state.data
-        st.update(current_ip="203.0.113.1", current_ip_at=time.time(), current_lane="warp", protection=True)
-        st["burned"] = {"203.0.113.9": {"until": time.time() + 3600, "at": time.time(), "reason": "spent", "session": ""}}
-        self.app.state.save()
-
-        with mock.patch("couchhop.app.play_ding") as ding:
-            # A fresh, unburned IP resets the free limit: one chime.
-            self.ip_results = [{"ok": True, "ip": "203.0.113.2", "warp": "on"}]
-            self.assertTrue(self.app.hop_now(reason="test", manual=False)["ok"])
-            self.assertEqual(ding.call_count, 1)
-
-            # Rotation failure: silent.
-            self.rotate_result = (False, "WARP rotate failed")
-            self.assertFalse(self.app.hop_now(reason="test", manual=False)["ok"])
-            self.assertEqual(ding.call_count, 1)
-            self.rotate_result = (True, "rotated")
-
-            # Unchanged IP after both attempts: silent.
-            self.ip_results = [
-                {"ok": True, "ip": "203.0.113.1", "warp": "on"},
-                {"ok": True, "ip": "203.0.113.1", "warp": "on"},
-            ]
-            with mock.patch("couchhop.app.time.sleep"):
-                self.assertFalse(self.app.hop_now(reason="test", manual=True)["ok"])
-            self.assertEqual(ding.call_count, 1)
-
-            # A changed IP already on the burn list does not reset the limit: silent.
-            self.ip_results = [{"ok": True, "ip": "203.0.113.9", "warp": "on"}]
-            self.assertFalse(self.app.hop_now(reason="test", manual=False)["ok"])
-            self.assertEqual(ding.call_count, 1)
-
-            # Chime switched off: a good hop stays silent.
-            self.app.settings.update({"sound_enabled": False})
-            self.ip_results = [{"ok": True, "ip": "203.0.113.3", "warp": "on"}]
-            self.assertTrue(self.app.hop_now(reason="test", manual=False)["ok"])
-            self.assertEqual(ding.call_count, 1)
-            self.app.settings.update({"sound_enabled": True})
-
-        # A broken audio device must never break the hop result.
-        with mock.patch("couchhop.app.play_ding", side_effect=RuntimeError("no audio")):
-            self.ip_results = [{"ok": True, "ip": "203.0.113.4", "warp": "on"}]
-            res = self.app.hop_now(reason="test", manual=False)
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["to_ip"], "203.0.113.4")
-
-    def test_hop_on_custom_lane_never_chimes(self) -> None:
-        self.app.settings.update({"custom_proxy": "socks5://127.0.0.1:1080", "lane": "custom"})
-        with mock.patch("couchhop.app.play_ding") as ding:
-            res = self.app.hop_now(manual=False)
-        self.assertFalse(res["ok"])
-        ding.assert_not_called()
-
     def test_run_probe_works_resets_counter_and_stores_last_probe(self) -> None:
         self.app.state.data.update(current_ip="198.51.100.1", current_ip_at=time.time())
         self.app.state.data["guard"]["consecutive_burned"] = 2

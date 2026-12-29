@@ -26,7 +26,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "restore_direct_on_exit": True,
     "start_on_login": False,
     "run_in_background": True,
-    "sound_enabled": True,
     "ui_port": 42817,
     "proxy_port": 42828,
     "ip_refresh_seconds": 90,
@@ -111,14 +110,10 @@ class SettingsStore:
         self.path = Path(path)
         self._lock = threading.RLock()
         loaded = read_json(self.path, {})
-        # v2.6 and older stored notifications_enabled for desktop popups. The
-        # popups are gone; carry the user's on/off choice to the fresh-IP chime.
-        if isinstance(loaded, dict) and "sound_enabled" not in loaded and "notifications_enabled" in loaded:
+        if isinstance(loaded, dict):
             loaded = dict(loaded)
-            loaded["sound_enabled"] = loaded.get("notifications_enabled")
-        if isinstance(loaded, dict) and "notifications_enabled" in loaded:
-            loaded = dict(loaded)
-            loaded.pop("notifications_enabled", None)
+            for legacy in ("sound_enabled", "notifications_enabled"):
+                loaded.pop(legacy, None)
         self._data = _merge_defaults(DEFAULT_SETTINGS, loaded)
         self._normalize()
 
@@ -145,7 +140,6 @@ class SettingsStore:
             "probe_cleanup",
             "start_on_login",
             "run_in_background",
-            "sound_enabled",
         ):
             d[key] = _as_bool(d.get(key), bool(DEFAULT_SETTINGS[key]))
 

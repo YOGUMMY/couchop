@@ -1534,7 +1534,6 @@
     const backgroundRows = [
       ["start_on_login", "Start with Windows", "Launch CouchHop in the background when you sign in."],
       ["run_in_background", "Keep running in the background", "Closing the window hides CouchHop to the tray so proxy and recovery keep working."],
-      ["sound_enabled", "Fresh IP chime", "Play a short chime only when a hop lands on a new, unburned IP and resets the free limit."],
     ].map(([key, title, desc]) => `<div class="check-row">
       <div class="check-copy"><div class="check-title">${esc(title)}</div><div class="check-desc">${esc(desc)}</div></div>
       <button class="switch" type="button" role="switch" aria-checked="${Boolean(s[key])}" aria-label="${esc(title)}" data-action="modal-setting" data-setting="${esc(key)}"></button>
@@ -1604,7 +1603,7 @@
 
     openModal(modalShell({
       title: "Settings",
-      sub: "Recovery behavior, background, startup, sound, and custom egress. Changes apply immediately.",
+      sub: "Recovery behavior, background, startup, and custom egress. Changes apply immediately.",
       body,
     }), { kind: "settings", focus: "#set-probe_model" });
   }

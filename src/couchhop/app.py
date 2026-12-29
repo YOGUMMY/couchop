@@ -17,7 +17,6 @@ from .opencode import OpenCodeClient
 from .paths import Paths
 from .proxy import LocalProxy
 from .settings import LANES, SettingsStore, StateStore
-from .sound import play_ding
 from .util import (
     DETACHED_PROCESS,
     format_clock,
@@ -453,22 +452,7 @@ class CouchHopApp:
     def wait_for_shutdown(self, timeout: float | None = None) -> bool:
         return self._shutdown_event.wait(timeout)
 
-    # ------------------------------------------------------------------ desktop / startup / sound
-    def chime_enabled(self) -> bool:
-        try:
-            return bool(self.settings.get("sound_enabled", True))
-        except Exception:
-            return True
-
-    def _chime_fresh_ip(self) -> None:
-        """Play the ding only after a verified fresh IP resets the free limit."""
-        if not self.chime_enabled():
-            return
-        try:
-            play_ding()
-        except Exception:
-            pass
-
+    # ------------------------------------------------------------------ desktop / startup
     def set_desktop(self, controller: Any, mode: str | None = None) -> None:
         self._desktop_controller = controller
         if controller is None:
@@ -764,7 +748,6 @@ class CouchHopApp:
                     extra.append(str(info["loc"]))
                 suffix = f" ({' · '.join(extra)})" if extra else ""
                 self.events.emit("ok", "egress", f"Egress hopped: {old_ip or '—'} → {new_ip}{suffix}")
-                self._chime_fresh_ip()
                 self.wake_guard()
                 return {"ok": True, "message": f"New egress IP: {new_ip}", "from_ip": old_ip, "to_ip": new_ip, "hop": hop}
             if same:

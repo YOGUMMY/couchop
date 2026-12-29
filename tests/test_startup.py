@@ -268,7 +268,7 @@ class SettingsSyncTests(TempEnvTestCase):
         settings = app.settings.all()
         self.assertIs(settings["start_on_login"], False)
         self.assertIs(settings["run_in_background"], True)
-        self.assertIs(settings["sound_enabled"], True)
+        self.assertNotIn("sound_enabled", settings)
         self.assertNotIn("notifications_enabled", settings)
 
     def test_update_settings_syncs_startup_entry_both_ways(self) -> None:

@@ -82,7 +82,7 @@ class FakeSettings(dict):
 
 class FakeApp:
     def __init__(self, **settings: object) -> None:
-        base = {"run_in_background": True, "start_on_login": False, "sound_enabled": True}
+        base = {"run_in_background": True, "start_on_login": False}
         base.update(settings)
         self.settings = FakeSettings(base)
         self.shutdown = False
@@ -252,11 +252,10 @@ class DesktopTests(unittest.TestCase):
         self.assertIn('data-target="github"', html)
         self.assertNotIn("feather", html.lower())
 
-    def test_ui_is_quiet_with_footer_status_and_fresh_ip_chime(self) -> None:
+    def test_ui_is_quiet_with_footer_status(self) -> None:
         html = (WEB / "index.html").read_text(encoding="utf-8")
         js = (WEB / "app.js").read_text(encoding="utf-8")
         css = (WEB / "app.css").read_text(encoding="utf-8")
-        sound_py = (SRC / "couchhop" / "sound.py").read_text(encoding="utf-8")
 
         # No bell, no popup cards, no toasts: action results land in the footer.
         for marker in (
@@ -279,17 +278,17 @@ class DesktopTests(unittest.TestCase):
             self.assertNotIn(gone, html)
         for marker in (
             "function flashStatus(",
-            "Fresh IP chime",
             "Background &amp; startup",
             "start_on_login",
             "run_in_background",
-            "sound_enabled",
             "window.couchhopOpenSettings",
             "renderOverview",
             "openSettingsModal",
         ):
             self.assertIn(marker, js)
         for gone in (
+            "Fresh IP chime",
+            "sound_enabled",
             "/api/notify",
             "/api/notifications/read",
             "/api/notifications/clear",
@@ -356,16 +355,13 @@ class DesktopTests(unittest.TestCase):
         for marker in (".icon-rail {", ".dash-layout {", ".usage-gauge {", ".metric-card {"):
             self.assertIn(marker, css)
 
-        # The popup/notification-center layer is gone; only the chime remains.
+        # The popup/notification-center layer and audio chimes are gone.
         self.assertFalse((SRC / "couchhop" / "popup.py").exists())
         self.assertFalse((SRC / "couchhop" / "notifications.py").exists())
+        self.assertFalse((SRC / "couchhop" / "sound.py").exists())
         for blob in (html, js, css):
-            for gone in ("PopupNotifier", "desktop popups", "Desktop popups", "UpdateLayeredWindow"):
+            for gone in ("PopupNotifier", "desktop popups", "Desktop popups", "UpdateLayeredWindow", "Fresh IP chime", "sound_enabled"):
                 self.assertNotIn(gone, blob)
-        for marker in ("def build_ding_wav(", "def play_ding(", "winsound"):
-            self.assertIn(marker, sound_py)
-        self.assertNotIn("PopupNotifier", sound_py)
-        self.assertNotIn("UpdateLayeredWindow", sound_py)
 
         # Minimal two-view layout: compact overview by default, advanced on demand.
         self.assertIn('data-view="simple"', html)

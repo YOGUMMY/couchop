@@ -242,7 +242,7 @@ class ServerTests(TempEnvTestCase):
             self.assertFalse(data["ok"])
             self.assertIn("Unknown API endpoint", data["message"])
         self.assertNotIn("notifications", self.app.snapshot())
-        self.assertIn("sound_enabled", self.app.settings.all())
+        self.assertNotIn("sound_enabled", self.app.settings.all())
 
     def test_session_endpoints_validate_input(self) -> None:
         status, _, data, _ = self._json("POST", "/api/resume", {"session_id": ""}, origin=self.origin)
