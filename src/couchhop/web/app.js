@@ -479,7 +479,6 @@
     const offset = usage.pct === null ? circumference : circumference * (1 - shownPct / 100);
     const gauge = $("#usage-gauge");
     const card = $("#usage-card");
-    const chip = $("#usage-chip");
     if (gauge) {
       gauge.className = `usage-gauge tone-${usage.tone}`;
       gauge.setAttribute("aria-label", `Chat usage ${usage.pct === null ? "unknown" : `${Math.round(usage.pct)} percent`} — ${usage.active?.title || usage.state}`);
@@ -493,11 +492,6 @@
       </div>`;
     }
     if (card) card.className = `side-card usage-card tone-${usage.tone}`;
-    if (chip) {
-      const on = Boolean(data.app?.protection);
-      chip.textContent = on ? "Live" : "Paused";
-      chip.className = `usage-chip ${on ? "tone-ok" : "tone-idle"}`;
-    }
     const breakdown = $("#usage-breakdown");
     if (breakdown) {
       const rows = usage.chats.slice(0, 8).map((chat) => {
