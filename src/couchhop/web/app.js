@@ -440,6 +440,90 @@
     maybeOpenPendingSettings();
   }
 
+  function num(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  function fmtTokens(value) {
+    const n = Math.max(0, num(value));
+    if (n >= 1e9) return `${(n / 1e9).toFixed(n >= 1e10 ? 0 : 1).replace(/\.0$/, "")}B`;
+    if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1).replace(/\.0$/, "")}M`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(n >= 1e5 ? 0 : 1).replace(/\.0$/, "")}k`;
+    return String(Math.round(n));
+  }
+
+  function usageModel(data) {
+    const source = data.opencode?.usage || {};
+    const chats = Array.isArray(source.chats) ? source.chats : [];
+    const active = source.active || chats[0] || null;
+    const totalTokens = num(source.total_tokens);
+    const totalCost = num(source.total_cost);
+    const chatCount = num(source.chat_count);
+    if (!active || active.percent === undefined || active.percent === null) {
+      return { pct: null, state: "No chats", detail: "No OpenCode chat usage yet", tone: "idle", active: null, chats, totalTokens, totalCost, chatCount };
+    }
+    const pct = Math.max(0, num(active.percent));
+    const tone = pct >= 100 ? "bad" : pct >= 85 ? "warn" : "ok";
+    const state = pct >= 100 ? "Over limit" : "used";
+    const detail = `${fmtTokens(active.tokens)} / ${fmtTokens(active.limit)} tokens`;
+    return { pct, state, detail, tone, active, chats, totalTokens, totalCost, chatCount };
+  }
+
+  function renderUsageSide(data) {
+    const usage = usageModel(data);
+    const pctText = usage.pct === null ? "—" : `${Math.round(usage.pct)}%`;
+    const radius = 46;
+    const circumference = 2 * Math.PI * radius;
+    const shownPct = usage.pct === null ? 0 : Math.min(100, Math.max(0, usage.pct));
+    const offset = usage.pct === null ? circumference : circumference * (1 - shownPct / 100);
+    const gauge = $("#usage-gauge");
+    const card = $("#usage-card");
+    const chip = $("#usage-chip");
+    if (gauge) {
+      gauge.className = `usage-gauge tone-${usage.tone}`;
+      gauge.setAttribute("aria-label", `Chat usage ${usage.pct === null ? "unknown" : `${Math.round(usage.pct)} percent`} — ${usage.active?.title || usage.state}`);
+      gauge.innerHTML = `<svg viewBox="0 0 120 120" aria-hidden="true">
+        <circle class="gauge-track" cx="60" cy="60" r="${radius}"/>
+        <circle class="gauge-fill" cx="60" cy="60" r="${radius}" stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}"/>
+      </svg>
+      <div class="usage-gauge-center">
+        <div class="usage-pct">${esc(pctText)}</div>
+        <div class="usage-state">${usage.pct === null ? "usage" : usage.pct >= 100 ? "over limit" : "used"}</div>
+      </div>`;
+    }
+    if (card) card.className = `side-card usage-card tone-${usage.tone}`;
+    if (chip) {
+      const on = Boolean(data.app?.protection);
+      chip.textContent = on ? "Live" : "Paused";
+      chip.className = `usage-chip ${on ? "tone-ok" : "tone-idle"}`;
+    }
+    const breakdown = $("#usage-breakdown");
+    if (breakdown) {
+      const rows = usage.chats.slice(0, 8).map((chat) => {
+        const rawPct = Math.max(0, num(chat.percent));
+        const width = Math.min(100, rawPct).toFixed(1);
+        const isActive = usage.active && chat.id === usage.active.id;
+        return `<div class="usage-row${isActive ? " active" : ""}" title="${esc(chat.title || "Untitled chat")} · ${Math.round(rawPct)}% · ${esc(fmtTokens(chat.tokens))} / ${esc(fmtTokens(chat.limit))} tokens">
+          <span class="usage-label">${esc(chat.title || "Untitled chat")}</span>
+          <span class="usage-val">${Math.round(rawPct)}%</span>
+          <span class="usage-bar"><i class="c-violet" style="width:${width}%"></i></span>
+        </div>`;
+      }).join("");
+      breakdown.innerHTML = `<div class="usage-note">${esc(usage.detail)}</div>${rows}`;
+      breakdown.title = usage.active ? `${usage.active.title} · ${usage.detail}` : usage.detail;
+    }
+    const cta = $("#btn-usage-action");
+    if (cta) {
+      const probeRunning = Boolean(data.app?.protection) && data.guard?.state === "probing";
+      const disabled = !state.connected || Boolean(data.busy) || probeRunning;
+      cta.disabled = disabled;
+      cta.innerHTML = `<span>${probeRunning ? "Checking…" : "Check quota"}</span>${icon("arrowRight")}`;
+      cta.title = "Run a fresh OpenCode quota probe on this egress.";
+    }
+    return { usage, chats: usage.chats, totalTokens: usage.totalTokens, totalCost: usage.totalCost, chatCount: usage.chatCount };
+  }
+
   function renderOverview(data) {
     const hero = $("#overview-hero");
     const heroBody = $("#overview-hero-body");
@@ -457,12 +541,11 @@
     const lane = egress.label || laneShort(active) || "No lane";
     const ip = egress.ip || "";
     const info = egress.ip_info || {};
-    const settings = data.app.settings || {};
     const g = data.guard || {};
     const gi = guardInfo(g);
-    const blocked = Number(data.stats?.blocked_count) || 0;
-    const resolved = Number(data.stats?.resolved_count) || 0;
-    const tracked = Number(data.stats?.active_sessions) || 0;
+    const blocked = num(data.stats?.blocked_count);
+    const resolved = num(data.stats?.resolved_count);
+    const tracked = num(data.stats?.active_sessions);
     const proxyRunning = Boolean(data.proxy?.running);
     const proxyPort = data.proxy?.port || data.app.proxy_port || "";
     const busy = guardBusy(data) || Boolean(data.busy);
@@ -509,14 +592,14 @@
 
     const alerts = [];
     if (egress.warp_leak) {
-      alerts.push(`<div class="burn-banner">${icon("alert")}<div><strong>WARP is not carrying OpenCode traffic.</strong> Cloudflare reports warp=${esc(info.warp || "off")}. Run Fix everything or Repair WARP in Advanced.</div></div>`);
+      alerts.push(`<div class="burn-banner">${icon("alert")}<div><strong>WARP is not carrying OpenCode traffic</strong> (warp=${esc(info.warp || "off")}). Run Fix everything or Repair WARP.</div></div>`);
     }
     if (egress.current_burned) {
       const b = egress.current_burned;
-      alerts.push(`<div class="burn-banner">${icon("alert")}<div><strong>Current IP is on the burn list${b.reason ? ` (${esc(b.reason)})` : ""}.</strong> Free quota should return around ${esc(fmtClock(b.until))} (${esc(fmtUntil(b.until))}). The guard will hop when it runs.</div></div>`);
+      alerts.push(`<div class="burn-banner">${icon("alert")}<div><strong>Current IP is on the burn list${b.reason ? ` (${esc(b.reason)})` : ""}.</strong> Free quota returns ${esc(fmtClock(b.until))} (${esc(fmtUntil(b.until))}).</div></div>`);
     }
     if (on && wired && egress.ip_at && Date.now() / 1000 - Number(egress.ip_at) > 120) {
-      alerts.push(`<div class="burn-banner">${icon("alert")}<div><strong>IP check is stale.</strong> Last verified ${esc(fmtAgo(egress.ip_at))}. Open Advanced and press Check IP to verify the current egress.</div></div>`);
+      alerts.push(`<div class="burn-banner">${icon("alert")}<div><strong>IP check is stale</strong> (${esc(fmtAgo(egress.ip_at))}). Press Check IP in Advanced.</div></div>`);
     }
 
     const guardLabel = titleCase(gi.label || "Idle");
@@ -533,10 +616,70 @@
     hero.className = `overview-hero ov-hero-${tone}`;
     heroBody.innerHTML = `
       <div class="ov-hero-copy">
+        <div class="ov-hero-kicker"><span class="hero-beacon ${tone === "ok" ? "ok" : tone === "warn" ? "warn" : "idle"}"></span>${on ? (tone === "ok" ? "Protected" : "Attention") : "Paused"}</div>
         <h1 class="ov-hero-title">${esc(title)}</h1>
-        <p class="ov-hero-sub">${esc(sub)}</p>
+        ${alerts.length ? "" : `<p class="ov-hero-sub">${esc(sub)}</p>`}
       </div>
       ${alerts.length ? `<div class="ov-alerts">${alerts.join("")}</div>` : ""}`;
+
+    const usage = renderUsageSide(data);
+
+    const creditsCard = $("#credits-card");
+    if (creditsCard) {
+      const totalTokens = usage.totalTokens;
+      const totalCost = usage.totalCost;
+      const chatCount = usage.chatCount;
+      const hasUsage = totalTokens > 0 || totalCost > 0;
+      const subParts = [];
+      subParts.push(`${chatCount} chat${chatCount === 1 ? "" : "s"}`);
+      subParts.push(totalCost > 0 ? `$${totalCost.toFixed(2)} spend` : "$0.00 spend");
+      subParts.push(hasUsage ? "all-time" : "no usage yet");
+      creditsCard.innerHTML = `
+        <div class="metric-card-head">
+          <div class="metric-card-label">Credits used</div>
+          <span class="metric-chip ${hasUsage ? "tone-active" : "tone-idle"}">${hasUsage ? "Total" : "None yet"}</span>
+        </div>
+        <div class="metric-card-value">${esc(fmtTokens(totalTokens))}<span class="metric-unit">token${totalTokens === 1 ? "" : "s"}</span></div>
+        <div class="metric-card-sub" title="Total OpenCode usage across every chat: input, output, reasoning and cache tokens, plus OpenCode session cost.">${esc(subParts.join(" · "))}</div>`;
+    }
+
+    const timeCard = $("#time-card");
+    if (timeCard) {
+      const uptime = data.app?.started_at ? Math.max(0, Date.now() / 1000 - num(data.app.started_at)) : 0;
+      const lp = data.last_probe || {};
+      const lastHop = data.last_hop_at ? fmtAgo(data.last_hop_at) : "never";
+      const lastProbe = lp.at ? fmtAgo(lp.at) : "never";
+      let nextTry = "—";
+      if (num(g.backoff_remaining) > 0) nextTry = fmtDuration(g.backoff_remaining);
+      else if (num(g.next_action_in) > 0) nextTry = fmtUntil(g.next_action_at);
+      else if (blocked > 0) nextTry = "due now";
+      timeCard.innerHTML = `
+        <div class="metric-card-head">
+          <div class="metric-card-label">Time in play</div>
+          <span class="metric-chip tone-active">Uptime</span>
+        </div>
+        <div class="metric-card-value">${esc(fmtDuration(uptime))}</div>
+        <div class="metric-card-sub time-facts">
+          <span><b>Last hop</b> ${esc(lastHop)}</span>
+          <span><b>Last probe</b> ${esc(lastProbe)}</span>
+          <span><b>Next try</b> ${esc(nextTry)}</span>
+        </div>`;
+    }
+
+    const queueBadge = $("#rail-queue-badge");
+    if (queueBadge) {
+      queueBadge.textContent = String(blocked);
+      queueBadge.classList.toggle("hidden", blocked <= 0);
+    }
+    const dashBadge = $("#dash-queue-badge");
+    if (dashBadge) {
+      dashBadge.textContent = String(blocked);
+      dashBadge.classList.toggle("hidden", blocked <= 0);
+    }
+    const led = $("#dash-led");
+    if (led) led.textContent = on ? `${lane} · protected` : "Protection paused";
+    const ledDot = $("#dash-led-dot");
+    if (ledDot) ledDot.className = `dash-led-dot ${tone === "ok" ? "ok" : tone === "warn" ? "warn" : "idle"}`;
 
     if (facts) {
       facts.innerHTML = `
@@ -566,7 +709,7 @@
       const laneRotates = active === "warp" || active === "tor";
       const canHop = laneRotates && !busy && state.connected;
       const launchSub = state.connected
-        ? (on && wired ? "Opens with CouchHop active" : "Opens with CouchHop ready")
+        ? (on && wired ? "Opens protected" : "Opens ready")
         : "Reconnect to launch";
       actions.innerHTML = `
         <button class="ov-action ov-action-primary" id="btn-launch" type="button" data-action="launch">
@@ -1908,6 +2051,12 @@
       case "wake": runTask(doWake); return;
       case "set-view":
         applyView(el.dataset.view || "simple", { persist: true, scroll: true });
+        return;
+      case "go-sessions":
+        applyView("advanced", { persist: true, scroll: true });
+        window.setTimeout(() => {
+          document.getElementById("sessions-panel")?.scrollIntoView({ block: "start" });
+        }, 60);
         return;
       case "settings": openSettingsModal(); return;
       case "launch": openLaunchModal(); return;

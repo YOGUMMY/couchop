@@ -1,23 +1,23 @@
-# CouchHop v2.7.0
+# CouchHop v2.8.0
 
 ![CouchHop — OpenCode control center for Windows](assets/banner.png)
 
-**CouchHop** is a native Windows control center for OpenCode 2.6.x. When a free-tier limit interrupts a chat, CouchHop rotates the egress path, verifies fresh quota with a temporary probe chat, and continues the work in a new session seeded with compact context. It runs quietly in the notification area, starts with Windows only when you ask it to, and plays one short chime when a hop lands on a fresh, unburned IP.
+**CouchHop** is a native Windows control center for OpenCode 2.6.x and 2.7.x. When a free-tier limit interrupts a chat, CouchHop rotates the egress path, verifies fresh quota with a temporary probe chat, and continues the work in a new session seeded with compact context. It runs quietly in the notification area, starts with Windows only when you ask it to, and plays one short chime when a hop lands on a fresh, unburned IP.
 
-CouchHop v2.7.0 removes the desktop popup layer completely. **Overview** stays compact at **900×640**, **Advanced** expands to **1220×840**, and the warm coffee palette remains. Action results land quietly in the footer status slot instead of popup cards or toasts. The chime lives in `sound.py` and fires only after a verified fresh-IP hop resets the free limit.
+CouchHop v2.8.0 rebuilds the dashboard UI in a **flat charcoal monochrome** style: a sidebar with a **Chat usage** ring that mirrors OpenCode's own per-chat context percentage, a **Credits used** card that totals real OpenCode token usage and cost across chats, a **Time in play** card, and a refreshed **Advanced** control room. **Overview** stays compact at **900×640**, **Advanced** still expands to **1220×840**, action results still land only in the footer status slot, and the fresh-IP chime still fires only after a verified fresh-IP hop resets the free limit.
 
 Inspired by **openhop**. Made by **[YOGUMMY](https://github.com/YOGUMMY)**.
 
-[![Download CouchHop v2.7.0](https://img.shields.io/badge/download-CouchHop.exe-e8a25f?style=flat-square)](https://github.com/YOGUMMY/couchop/releases/tag/v2.7.0)
-![Version](https://img.shields.io/badge/version-2.7.0-e8a25f?style=flat-square)
-![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2b211a?style=flat-square)
-[![License](https://img.shields.io/badge/license-MIT-2b211a?style=flat-square)](LICENSE)
+[![Download CouchHop v2.8.0](https://img.shields.io/badge/download-CouchHop.exe-292929?style=flat-square)](https://github.com/YOGUMMY/couchop/releases/tag/v2.8.0)
+![Version](https://img.shields.io/badge/version-2.8.0-292929?style=flat-square)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-161616?style=flat-square)
+[![License](https://img.shields.io/badge/license-MIT-161616?style=flat-square)](LICENSE)
 
 ![CouchHop compact Overview on Windows](assets/screenshot.png)
 
 ## Download
 
-Download **`CouchHop.exe`** and the optional **`CouchHop.exe.sha256`** from the [**v2.7.0 GitHub Release**](https://github.com/YOGUMMY/couchop/releases/tag/v2.7.0).
+Download **`CouchHop.exe`** and the optional **`CouchHop.exe.sha256`** from the [**v2.8.0 GitHub Release**](https://github.com/YOGUMMY/couchop/releases/tag/v2.8.0).
 
 CouchHop ships as a single self-contained **`CouchHop.exe`**: Python, `pywebview`, the local UI, proxy, watcher, guard, tray icon, chime, and OpenCode integration are all bundled. No zip. No folder. No Python install or repository download is required.
 
@@ -42,6 +42,16 @@ Get-Content .\CouchHop.exe.sha256
 
 ## What's new
 
+### v2.8.0
+
+- **Flat charcoal monochrome dashboard.** The violet neumorphic palette is replaced by neutral charcoal (`--canvas: #141414`, `--surface: #1b1b1b`, `--accent: #f2f2f2`) with flat cards, faint hairline borders, and no violet glow. The desktop brand mark, favicon, app icon, and README visuals match.
+- **Cleaner sidebar.** The duplicated slim icon rail is gone, leaving one sidebar with the identity card, **Settings**, and the **Chat usage** card. Dead links are gone too: no **Analytics** jump to Advanced and no **Messages** jump to Sessions.
+- **Real chat usage ring.** The ring shows the active OpenCode chat's context usage from the local OpenCode database — the same math as OpenCode's own `63% · 126k / 200k` indicator — using the latest assistant message tokens (`input + output + reasoning + cache`) against the model's context limit. Underneath, the recent chats are listed with their own percentage and token counts.
+- **Real Credits used and Time in play.** The **Credits used** card totals real OpenCode usage across chats — all-time tokens (input, output, reasoning, cache) plus OpenCode session cost (`$0.00` for free models) — instead of counting CouchHop's own probes, resumes, and continuations. **Time in play** shows uptime, last hop, last probe, and next try.
+- **No filler.** No music player, profile card, or unrelated widgets; every card shows live data. **Settings** opens the modal from the sidebar, dock, or top bar.
+- **Unchanged behavior.** Compact **900×640** Overview and expanded **1220×840** Advanced, every tested ID and hook, footer-only action feedback, no desktop popups, fresh-IP chime only, never auto-installing OpenCode, and the single-file `CouchHop.exe` release.
+- **Quality:** 272 tests and 20 subtests pass, including the new UI markers, palette, usage model, credits/time cards, and version checks. The executable carries `2.8.0` Windows version metadata.
+
 ### v2.7.0
 
 - **Desktop popups are gone.** The layered popup window, notification center, unread state, tray balloons, and the `/api/notify` relay have been removed. No card appears over the bottom-right corner, whether standalone, during a hop, or after an action. `popup.py` and `notifications.py` no longer exist.
@@ -53,7 +63,7 @@ Get-Content .\CouchHop.exe.sha256
 
 ### Earlier releases
 
-- **v2.6.0:** compact **900×640** Overview and expanded **1220×840** Advanced, warm coffee palette, and removal of the in-app bell, notification center, unread badges, and in-page toasts. Native desktop popups from that release are removed in v2.7.0.
+- **v2.6.0:** compact **900×640** Overview and expanded **1220×840** Advanced, warm coffee palette (replaced by the charcoal dashboard in v2.8.0), and removal of the in-app bell, notification center, unread badges, and in-page toasts. Native desktop popups from that release are removed in v2.7.0.
 - **v2.5.0:** Cloudflare WARP auto-install, `ECONNREFUSED` auto-repair, opt-in startup registry changes, tray-only `--background` launch, one-folder build, and the first Overview/Advanced split with the dead-space fix.
 - **v2.4.3:** uncompressed 32-bit BMP frames for the 16–128px icon entries so Edge downloads show the CouchHop logo; Windows 11 native DWM corner rounding with no window region or edge line.
 - **v2.4.2:** disabled the Mica/WinUI system backdrop so no dark square showed behind the rounded corners.
@@ -67,11 +77,13 @@ Get-Content .\CouchHop.exe.sha256
 
 All screenshots use demo data and documentation IP ranges.
 
-**Compact by default.** Overview at 900×640 shows whether OpenCode is protected, where traffic is going, the three actions that matter, and recent activity without dashboard clutter. The view switch and Settings sit in the hero dock.
+**Compact by default.** Overview at 900×640 pairs the sidebar with the protection hero: the **Chat usage** ring, **Credits used** and **Time in play** cards, four live status facts, the three primary actions, and **Recent activity**. The view switch and Settings sit in the hero dock.
 
-![CouchHop compact Overview with protection status, four status facts, primary actions, and recent activity](assets/screenshot.png)
+![CouchHop compact Overview with sidebar Chat usage ring, Credits used and Time in play cards, status facts, primary actions, and recent activity](assets/screenshot.png)
 
-**Advanced when you need it.** Switching to Advanced expands the window to 1220×840 for **Routing** telemetry, **Auto recovery**, live stats, the recovery queue, the activity log, egress routes with recent hops, and diagnostics.
+**Chat usage at a glance.** The **Chat usage** card shows the active chat's real OpenCode context usage in a single circular gauge — percentage in the center, `tokens / limit` underneath, and recent chats with their own percentage bars. **Credits used** totals all-time OpenCode usage across chats (tokens and cost), and **Time in play** tracks uptime, last hop, last probe, and the next scheduled try.
+
+**Advanced when you need it.** Switching to Advanced expands the window to 1220×840 for **Routing** telemetry, **Auto recovery**, live stats, the recovery queue, the activity log, egress routes with recent hops, and diagnostics — restyled in the same charcoal palette.
 
 ![CouchHop Advanced view with Routing, Auto recovery, stats cards, Sessions, Egress route with Recent hops, and Diagnostics](assets/shot-advanced.png)
 
@@ -98,7 +110,7 @@ All screenshots use demo data and documentation IP ranges.
 | **OS** | Windows 10 or 11 |
 | **Standalone app** | None beyond Windows; Edge WebView2 Runtime is included with Windows 11 and current Windows 10 |
 | **From source** | Python 3.11+ (tested on 3.14); `pywebview>=6.2,<7` for the native window |
-| **OpenCode** | Desktop / CLI 2.6.x for detection, probes, continuation, and launching (never auto-installed) |
+| **OpenCode** | Desktop / CLI 2.6.x or 2.7.x for detection, probes, continuation, and launching (never auto-installed) |
 | **WARP lane** | Cloudflare WARP (`warp-cli.exe`); CouchHop auto-installs it from Cloudflare's signed MSI on Windows when missing, with a UAC prompt if not elevated |
 | **Tor lane** | Tor SOCKS5 on `127.0.0.1:9050` and control port on `127.0.0.1:9051` (empty/null auth) |
 | **Custom lane** | Optional HTTP, HTTPS, or SOCKS5 proxy with optional credentials |
@@ -187,14 +199,16 @@ Egress IP checks go through the local proxy to `https://www.cloudflare.com/cdn-c
 
 ### Interface
 
-The app has two views, switched with the **Overview / Advanced** control. CouchHop remembers your last choice locally (`localStorage`) and defaults to Overview on a fresh install. In the desktop window, Overview is compact (900×640) and Advanced expands the window (1220×840).
+The app has two views, switched with the **Overview / Advanced** control (hero dock or top bar). CouchHop remembers your last choice locally (`localStorage`) and defaults to Overview on a fresh install. In the desktop window, Overview is compact (900×640) and Advanced expands the window (1220×840).
 
 | View / Panel | Purpose |
 | --- | --- |
 | **Title bar (desktop)** | CouchHop mark and wordmark, **for OpenCode** subtitle, minimize and close only (no maximize/fullscreen) |
+| **Top bar** | Brand, **Overview / Advanced** switch, and **Settings**; in Advanced the live rail shows Auto recovery, Queue, Proxy, and Lane |
 | **Overview dock (desktop, Overview)** | **Overview / Advanced** switch and **Settings** sit in the top-right of the Overview hero |
-| **Top bar (Advanced / browser)** | Brand, **Overview / Advanced** switch, **Settings**; in Advanced the live rail shows Auto recovery, Queue, Proxy, and Lane |
-| **Overview (default)** | Plain-language protection hero with current route and wiring, four status facts (Route, Egress IP, Auto recovery, Sessions), **Launch OpenCode** / **Hop now** / **Fix everything** actions, and **Recent activity**. Switches live in Advanced and Settings |
+| **Sidebar (Overview)** | Identity card with live status LED, **Dashboard / Settings / Quit** links, and the **Chat usage** card |
+| **Chat usage card** | Circular gauge of the active OpenCode chat's context usage (latest assistant message tokens over the model's context limit), token/limit caption, a recent-chat percentage list, and **Check quota** for a fresh probe |
+| **Overview (default)** | Plain-language protection hero with current route and wiring, **Credits used** card (all-time OpenCode tokens and cost across chats), **Time in play** card (uptime, last hop, last probe, next try), four status facts (Route, Egress IP, Auto recovery, Sessions), **Launch OpenCode** / **Hop now** / **Fix everything** actions, and **Recent activity**. Switches live in Advanced and Settings |
 | **Routing (Advanced)** | Master switch, four-lane selector, egress IP and WARP metadata, Hop now / Test quota / Check IP, live proxy telemetry |
 | **Auto recovery (Advanced)** | Queue count, Recover blocked chats / Probe first / Auto-hop switches, current state, next action, spent-IP streak, last probe, **Check now** |
 | **Stats (Advanced)** | Blocked, resolved, continued fresh, egress hops, and probe counts |
@@ -204,7 +218,7 @@ The app has two views, switched with the **Overview / Advanced** control. CouchH
 | **Activity (Advanced)** | Live event feed with limits, probes, hops, repairs, and errors, mirrored to `couchhop.log` |
 | **Settings** | Probe model, custom proxy, **Recovery behavior** switches, **Background & startup** switches (**Start with Windows**, **Keep running in the background**, **Fresh IP chime**) with live status chips, and timing/limits |
 
-Sensitive actions open a confirmation dialog first. The Advanced heading carries a **Back to overview** button, and **Settings** is reachable from the Overview dock, the Advanced top bar, and the tray menu. Action results and errors briefly appear in the footer status slot where **Local only** normally sits.
+Sensitive actions open a confirmation dialog first. The Advanced heading carries a **Back to overview** button, and **Settings** is reachable from the hero dock, the top bar, the sidebar, and the tray menu. Action results and errors briefly appear in the footer status slot where **Local only** normally sits.
 
 ## Configuration
 
@@ -366,7 +380,7 @@ CouchHop/
 - **WARP lane not ready:** run **Repair WARP** in the Routing or Diagnostics panel. It registers the client if needed, configures WarpProxy mode on the configured port (`40000` by default), and reconnects. `warp-cli status` and `warp-cli settings` show the raw state.
 - **OpenCode keeps reporting ECONNREFUSED:** CouchHop should repair it automatically; check Activity for the `fix` entry and `last_connection_repair` in `state.json`. If protection is off and OpenCode is not wired to CouchHop, nothing else is changed. If a warning says the OpenCode service did not restart, run `opencode service restart` (or restart OpenCode Desktop) manually.
 - **Closing the window did not quit:** that is background mode. Right-click the tray icon and choose **Quit**, or turn off **Keep running in the background** in Settings. Without a working tray, CouchHop lets the window close instead of hiding with no way back.
-- **No action popups or toasts:** v2.7.0 intentionally has none. Action results and errors flash briefly in the footer status slot next to the version; hop outcomes stay in Activity and **Recent hops**.
+- **No action popups or toasts:** v2.8.0 keeps the quiet footer from v2.7.0. Action results and errors flash briefly in the footer status slot next to the version; hop outcomes stay in Activity and **Recent hops**.
 - **No chime on a fresh-IP hop:** check **Settings → Background & startup → Fresh IP chime**. It plays only after a WARP or Tor hop verifies a new, unburned IP; failed rotations, unchanged IPs, already-burned IPs, Custom/Direct lanes, and a disabled switch stay silent. Check Windows output volume too. A legacy `notifications_enabled` setting carries over automatically.
 - **Start with Windows did not apply:** enabling the toggle requires writing `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. If the write fails, the toggle rolls back to its previous value and CouchHop logs a warning. Startup is not synced automatically at launch; toggle it in Settings.
 - **Tor lane unavailable:** start Tor and confirm `127.0.0.1:9050` is listening with control port `127.0.0.1:9051` allowing empty/null authentication.

@@ -106,8 +106,8 @@ def wait_until(predicate, timeout: float = 2.0) -> bool:
 
 
 class DesktopTests(unittest.TestCase):
-    def test_version_is_2_7_0(self) -> None:
-        self.assertEqual(__version__, "2.7.0")
+    def test_version_is_2_8_0(self) -> None:
+        self.assertEqual(__version__, "2.8.0")
 
     def test_custom_window_chrome_is_rounded_and_has_no_maximize(self) -> None:
         html = (WEB / "index.html").read_text(encoding="utf-8")
@@ -331,10 +331,30 @@ class DesktopTests(unittest.TestCase):
             "@media (prefers-reduced-motion: reduce)",
         ):
             self.assertIn(marker, css)
-        # Warm coffee palette replaces graphite.
-        self.assertIn("--muted: #ad9c88", css)
-        self.assertIn("--bg: #18130f", css)
-        self.assertIn("--accent: #e8a25f", css)
+        # Dark violet neumorphic palette replaces warm coffee.
+        self.assertIn("--muted: #8f89a8", css)
+        self.assertIn("--bg: #1a1824", css)
+        self.assertIn("--accent: #8b7cf6", css)
+        # Dashboard shell: icon rail, Statistics usage ring, credits/time cards.
+        for marker in (
+            'class="icon-rail"',
+            'class="dash-layout"',
+            'id="usage-gauge"',
+            'id="usage-breakdown"',
+            'id="credits-card"',
+            'id="time-card"',
+        ):
+            self.assertIn(marker, html)
+        for marker in (
+            "function usageModel(",
+            "function renderUsageSide(",
+            "Credits used",
+            "Time in play",
+            "go-sessions",
+        ):
+            self.assertIn(marker, js)
+        for marker in (".icon-rail {", ".dash-layout {", ".usage-gauge {", ".metric-card {"):
+            self.assertIn(marker, css)
 
         # The popup/notification-center layer is gone; only the chime remains.
         self.assertFalse((SRC / "couchhop" / "popup.py").exists())

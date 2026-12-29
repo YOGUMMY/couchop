@@ -1740,7 +1740,7 @@ class CouchHopApp:
                 "warp_leak": warp_leak,
             },
             "proxy": proxy_stats,
-            "opencode": {**opencode_info, "wiring": wiring},
+            "opencode": {**opencode_info, "wiring": wiring, "usage": self.opencode.usage_summary()},
             "guard": guard,
             "sessions": sessions,
             "hops": hops,

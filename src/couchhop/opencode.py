@@ -1,6 +1,8 @@
 """OpenCode integration: service.json wiring, CLI runs, probes, resume, and fresh-chat handoff."""
 from __future__ import annotations
 
+import gzip
+import base64
 import json
 import os
 import re
@@ -36,6 +38,10 @@ ALL_PROXY_KEYS = ("ALL_PROXY", "all_proxy")
 SERVICE_ENV_KEYS = PROXY_KEYS + NO_PROXY_KEYS
 PROBE_TITLE = "CouchHop probe"
 PROBE_MESSAGE = "Reply with exactly: OK"
+DEFAULT_CONTEXT_LIMIT = 200_000
+_USAGE_TTL = 1.0
+_LIMIT_TTL = 300.0
+_USAGE_CHAT_LIMIT = 8
 CONTINUED_SUFFIX = " · continued"
 _CONTINUATION_SUMMARY_MAX = 9000
 _CONTINUATION_MESSAGE_MAX = 600
@@ -207,6 +213,44 @@ def model_to_string(obj: Any) -> str:
     return ""
 
 
+def _token_sum(tok: Any) -> int:
+    if not isinstance(tok, dict):
+        return 0
+    cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
+    total = 0
+    for key in ("input", "output", "reasoning"):
+        try:
+            total += int(tok.get(key) or 0)
+        except (TypeError, ValueError):
+            pass
+    for key in ("read", "write"):
+        try:
+            total += int(cache.get(key) or 0)
+        except (TypeError, ValueError):
+            pass
+    return total
+
+
+def _model_parts(raw: Any) -> tuple[str, str]:
+    obj = raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return "", ""
+        if text.startswith("{"):
+            try:
+                obj = json.loads(text)
+            except Exception:
+                return "", text
+        else:
+            return "", text
+    if isinstance(obj, dict):
+        provider = str(obj.get("providerID") or obj.get("provider") or "")
+        model_id = str(obj.get("id") or obj.get("modelID") or obj.get("model") or "")
+        return provider, model_id
+    return "", ""
+
+
 class OpenCodeClient:
     def __init__(self, app: Any) -> None:
         self.app = app
@@ -217,6 +261,8 @@ class OpenCodeClient:
         self._service_cache: tuple[float, str] | None = None
         self._version_cache: tuple[float, str] | None = None
         self._log_model_cache: tuple[float, str] | None = None
+        self._limit_cache: tuple[float, dict[str, int]] | None = None
+        self._usage_cache: tuple[float, int, int, dict[str, Any]] | None = None
 
     # ------------------------------------------------------------------ discovery
     def cli_path(self) -> Path | None:
@@ -534,6 +580,201 @@ class OpenCodeClient:
             return None
         finally:
             con.close()
+
+    # ------------------------------------------------------------------ usage
+    def _model_limits(self, con: sqlite3.Connection) -> dict[str, int]:
+        now = time.time()
+        if self._limit_cache and now - self._limit_cache[0] < _LIMIT_TTL:
+            return self._limit_cache[1]
+        limits: dict[str, int] = {}
+        try:
+            rows = con.execute(
+                "SELECT key, value FROM kv WHERE key LIKE 'models-dev:%:catalog'"
+            ).fetchall()
+        except Exception:
+            rows = []
+        for row in rows:
+            try:
+                envelope = json.loads(row["value"] or "{}")
+                base = envelope.get("base") if isinstance(envelope, dict) else ""
+                raw = gzip.decompress(base64.b64decode(base or ""))
+                catalog = json.loads(raw.decode("utf-8"))
+            except Exception:
+                continue
+            if not isinstance(catalog, list):
+                continue
+            for provider in catalog:
+                if not isinstance(provider, dict):
+                    continue
+                info = provider.get("info") if isinstance(provider.get("info"), dict) else {}
+                pid = str(info.get("id") or provider.get("id") or "")
+                for model in provider.get("models") or []:
+                    if not isinstance(model, dict):
+                        continue
+                    limit = (model.get("limit") or {}).get("context") if isinstance(model.get("limit"), dict) else None
+                    try:
+                        limit_int = int(limit or 0)
+                    except (TypeError, ValueError):
+                        limit_int = 0
+                    if limit_int <= 0:
+                        continue
+                    mid = str(model.get("id") or model.get("modelID") or "")
+                    if not mid:
+                        continue
+                    if pid:
+                        limits[f"{pid}/{mid}"] = limit_int
+                    limits[mid] = max(limits.get(mid, 0), limit_int)
+        self._limit_cache = (now, limits)
+        return limits
+
+    @staticmethod
+    def _usage_empty(available: bool = False) -> dict[str, Any]:
+        return {
+            "available": available,
+            "active": None,
+            "chats": [],
+            "context_pct": None,
+            "context_tokens": 0,
+            "context_limit": DEFAULT_CONTEXT_LIMIT,
+            "total_tokens": 0,
+            "total_cost": 0.0,
+            "chat_count": 0,
+            "updated_at": time.time(),
+        }
+
+    def usage_summary(self, force: bool = False) -> dict[str, Any]:
+        """Read real OpenCode chat context usage and cumulative token/cost totals."""
+        db = self.paths.opencode_db()
+        if not db.is_file():
+            return self._usage_empty()
+        try:
+            stat = db.stat()
+        except OSError:
+            return self._usage_empty()
+        now = time.time()
+        if (
+            not force
+            and self._usage_cache
+            and self._usage_cache[1] == stat.st_mtime_ns
+            and self._usage_cache[2] == stat.st_size
+            and now - self._usage_cache[0] < _USAGE_TTL
+        ):
+            return self._usage_cache[3]
+        con = self._connect_db()
+        if con is None:
+            return self._usage_empty()
+        token_cols = ("tokens_input", "tokens_output", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write")
+        try:
+            cols = {str(row[1]) for row in con.execute("PRAGMA table_info(session_v2)").fetchall()}
+            has_token_cols = all(name in cols for name in token_cols)
+            selects = [
+                "id", "title", "directory", "model", "time_created", "time_updated",
+                "time_archived", "parent_id",
+                "cost" if "cost" in cols else "0.0 AS cost",
+            ]
+            for name in token_cols:
+                selects.append(f"{name}" if name in cols else f"0 AS {name}")
+            rows = con.execute(
+                f"SELECT {', '.join(selects)} FROM session_v2 ORDER BY time_updated DESC"
+            ).fetchall()
+            limits = self._model_limits(con)
+            total_tokens = 0
+            total_cost = 0.0
+            chat_count = 0
+            chats: list[dict[str, Any]] = []
+            for row in rows:
+                if row["parent_id"]:
+                    continue
+                provider, model_id = _model_parts(row["model"])
+                title = str(row["title"] or "")
+                is_probe = title == PROBE_TITLE or model_id == "demo"
+                row_total = sum(int(row[name] or 0) for name in token_cols)
+                try:
+                    row_cost = float(row["cost"] or 0.0)
+                except (TypeError, ValueError):
+                    row_cost = 0.0
+                if not is_probe:
+                    total_tokens += row_total
+                    total_cost += row_cost
+                    if row_total > 0:
+                        chat_count += 1
+                if row["time_archived"] or is_probe or len(chats) >= _USAGE_CHAT_LIMIT:
+                    continue
+                sid = str(row["id"] or "")
+                if not sid:
+                    continue
+                try:
+                    messages = con.execute(
+                        "SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' "
+                        "ORDER BY seq DESC LIMIT 80",
+                        (sid,),
+                    ).fetchall()
+                except Exception:
+                    continue
+                context_tokens = None
+                message_model: Any = None
+                for msg in messages:
+                    try:
+                        payload = json.loads(msg["data"] or "{}")
+                    except Exception:
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    tokens = _token_sum(payload.get("tokens"))
+                    if tokens <= 0:
+                        continue
+                    context_tokens = tokens
+                    message_model = payload.get("model")
+                    break
+                if context_tokens is None:
+                    continue
+                if not model_id and message_model:
+                    provider, model_id = _model_parts(message_model)
+                    if model_id == "demo":
+                        continue
+                key = f"{provider}/{model_id}" if provider and model_id else model_id
+                limit = int(limits.get(key) or limits.get(model_id) or DEFAULT_CONTEXT_LIMIT)
+                if limit <= 0:
+                    limit = DEFAULT_CONTEXT_LIMIT
+                pct = round((context_tokens / limit) * 100.0, 2)
+                chats.append(
+                    {
+                        "id": sid,
+                        "title": title or "Untitled chat",
+                        "model": model_to_string(row["model"]) or (f"{provider}/{model_id}" if provider and model_id else model_id),
+                        "provider": provider,
+                        "model_id": model_id,
+                        "percent": pct,
+                        "tokens": context_tokens,
+                        "limit": limit,
+                        "total_tokens": row_total,
+                        "cost": round(row_cost, 6),
+                        "updated": int(row["time_updated"] or 0),
+                    }
+                )
+            if not has_token_cols:
+                total_tokens = sum(int(chat["tokens"]) for chat in chats)
+                chat_count = len(chats)
+            active = chats[0] if chats else None
+            summary = {
+                "available": True,
+                "active": active,
+                "chats": chats,
+                "context_pct": active["percent"] if active else None,
+                "context_tokens": active["tokens"] if active else 0,
+                "context_limit": active["limit"] if active else DEFAULT_CONTEXT_LIMIT,
+                "total_tokens": total_tokens,
+                "total_cost": round(total_cost, 6),
+                "chat_count": chat_count,
+                "updated_at": now,
+            }
+        except Exception as exc:
+            summary = self._usage_empty()
+            summary["error"] = str(exc)
+        finally:
+            con.close()
+        self._usage_cache = (now, stat.st_mtime_ns, stat.st_size, summary)
+        return summary
 
     def build_continuation_context(self, sid: str) -> dict[str, Any] | None:
         """Read compact handoff context from OpenCode's database (read-only)."""
