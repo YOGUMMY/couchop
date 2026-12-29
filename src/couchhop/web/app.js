@@ -507,7 +507,7 @@
         return `<div class="usage-row${isActive ? " active" : ""}" title="${esc(chat.title || "Untitled chat")} · ${Math.round(rawPct)}% · ${esc(fmtTokens(chat.tokens))} / ${esc(fmtTokens(chat.limit))} tokens">
           <span class="usage-label">${esc(chat.title || "Untitled chat")}</span>
           <span class="usage-val">${Math.round(rawPct)}%</span>
-          <span class="usage-bar"><i class="c-violet" style="width:${width}%"></i></span>
+          <span class="usage-bar"><svg viewBox="0 0 100 3" preserveAspectRatio="none" aria-hidden="true"><rect class="usage-track" x="0" y="0" width="100" height="3"/><rect class="usage-fill" x="0" y="0" width="${width}" height="3"/></svg></span>
         </div>`;
       }).join("");
       breakdown.innerHTML = `<div class="usage-note">${esc(usage.detail)}</div>${rows}`;
