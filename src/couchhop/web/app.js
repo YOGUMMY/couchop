@@ -632,7 +632,7 @@
       const hasUsage = totalTokens > 0 || totalCost > 0;
       const subParts = [];
       subParts.push(`${chatCount} chat${chatCount === 1 ? "" : "s"}`);
-      subParts.push(totalCost > 0 ? `$${totalCost.toFixed(2)} spend` : "$0.00 spend");
+      if (totalCost > 0) subParts.push(`$${totalCost.toFixed(2)} spend`);
       subParts.push(hasUsage ? "all-time" : "no usage yet");
       creditsCard.innerHTML = `
         <div class="metric-card-head">

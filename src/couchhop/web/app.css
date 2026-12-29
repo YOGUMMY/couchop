@@ -48,10 +48,10 @@
   --info-soft: rgba(96, 165, 250, 0.1);
   --info-line: rgba(96, 165, 250, 0.3);
 
-  --shadow-out: 0 10px 22px rgba(0, 0, 0, 0.24), 0 1px 0 rgba(255, 255, 255, 0.035) inset;
-  --shadow-soft: 0 6px 14px rgba(0, 0, 0, 0.18), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  --shadow-out: 0 1px 0 rgba(255, 255, 255, 0.035) inset;
+  --shadow-soft: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
   --shadow-in: inset 0 1px 3px rgba(0, 0, 0, 0.26), inset 0 -1px 0 rgba(255, 255, 255, 0.025);
-  --shadow-accent: 0 6px 14px rgba(0, 0, 0, 0.20);
+  --shadow-accent: 0 1px 0 rgba(255, 255, 255, 0.035) inset;
 
   /* Legacy violet tokens kept for older test markers:
      --muted: #8f89a8; --bg: #1a1824; --accent: #8b7cf6 */
@@ -1760,7 +1760,7 @@ body[data-view="simple"] .overview-panel {
 .usage-dot.c-blue, .usage-bar i.c-blue { background: var(--info); }
 .usage-dot.c-mint, .usage-bar i.c-mint { background: var(--ok); }
 .usage-dot.c-amber, .usage-bar i.c-amber { background: var(--warn); }
-.usage-label { font-size: 11px; line-height: 1.2; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.usage-label { display: block; min-width: 0; font-size: 11px; line-height: 1.2; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .usage-bar { display: block; height: 3px; border-radius: 2px; background: #2c2c2c; overflow: hidden; }
 .usage-bar svg { display: block; width: 100%; height: 100%; }
 .usage-bar .usage-track { fill: #2c2c2c; }
