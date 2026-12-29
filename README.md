@@ -4,7 +4,7 @@
 
 **CouchHop** is a native Windows control center for OpenCode 2.6.x and 2.7.x. When a free-tier limit interrupts a chat, CouchHop rotates the egress path, verifies fresh quota with a temporary probe chat, and continues the work in a new session seeded with compact context. It runs quietly in the notification area, starts with Windows only when you ask it to, and plays one short chime when a hop lands on a fresh, unburned IP.
 
-CouchHop v2.8.0 rebuilds the dashboard UI in a **flat charcoal monochrome** style: a sidebar with a **Chat usage** ring that mirrors OpenCode's own per-chat context percentage, a **Credits used** card that totals real OpenCode token usage and cost across chats, a **Time in play** card, and a refreshed **Advanced** control room. **Overview** stays compact at **900×640**, **Advanced** still expands to **1220×840**, action results still land only in the footer status slot, and the fresh-IP chime still fires only after a verified fresh-IP hop resets the free limit.
+CouchHop v2.8.0 rebuilds the dashboard UI in a **flat charcoal monochrome** style: a sidebar with a **Chat usage** ring that mirrors OpenCode's own per-chat context percentage, a **Credits used** card that totals real OpenCode token usage and cost across chats, a **Time running** card, and a refreshed **Advanced** control room. **Overview** stays compact at **900×640**, **Advanced** still expands to **1220×840**, action results still land only in the footer status slot, and the fresh-IP chime still fires only after a verified fresh-IP hop resets the free limit.
 
 Inspired by **openhop**. Made by **[YOGUMMY](https://github.com/YOGUMMY)**.
 
@@ -47,7 +47,7 @@ Get-Content .\CouchHop.exe.sha256
 - **Flat charcoal monochrome dashboard.** The violet neumorphic palette is replaced by neutral charcoal (`--canvas: #141414`, `--surface: #1b1b1b`, `--accent: #f2f2f2`) with flat cards, faint hairline borders, and no violet glow. The desktop brand mark, favicon, app icon, and README visuals match.
 - **Cleaner sidebar.** The duplicated slim icon rail, identity card, and duplicate Dashboard/Settings links are gone, leaving one sidebar with just the **Chat usage** card. The top bar already carries the brand, Overview/Advanced switch, and Settings.
 - **Real chat usage ring.** The ring shows the active OpenCode chat's context usage from the local OpenCode database — the same math as OpenCode's own `63% · 126k / 200k` indicator — using the latest assistant message tokens (`input + output + reasoning + cache`) against the model's context limit. Underneath, the recent chats are listed with their own percentage and token counts.
-- **Real Credits used and Time in play.** The **Credits used** card totals real OpenCode usage across chats — all-time tokens (input, output, reasoning, cache) plus OpenCode session cost (`$0.00` for free models) — instead of counting CouchHop's own probes, resumes, and continuations. **Time in play** shows uptime, last hop, last probe, and next try.
+- **Real Credits used and Time running.** The **Credits used** card totals real OpenCode usage across chats — all-time tokens (input, output, reasoning, cache) plus OpenCode session cost (`$0.00` for free models) — instead of counting CouchHop's own probes, resumes, and continuations. **Time running** shows uptime, last hop, last probe, and next try.
 - **No filler.** No music player, profile card, or unrelated widgets; every card shows live data. **Settings** opens the modal from the sidebar, dock, or top bar.
 - **Unchanged behavior.** Compact **900×640** Overview and expanded **1220×840** Advanced, every tested ID and hook, footer-only action feedback, no desktop popups, fresh-IP chime only, never auto-installing OpenCode, and the single-file `CouchHop.exe` release.
 - **Quality:** 272 tests and 20 subtests pass, including the new UI markers, palette, usage model, credits/time cards, and version checks. The executable carries `2.8.0` Windows version metadata.
@@ -77,11 +77,11 @@ Get-Content .\CouchHop.exe.sha256
 
 All screenshots use demo data and documentation IP ranges.
 
-**Compact by default.** Overview at 900×640 pairs the sidebar with the protection hero: the **Chat usage** ring, **Credits used** and **Time in play** cards, four live status facts, the three primary actions, and **Recent activity**. The view switch and Settings sit in the hero dock.
+**Compact by default.** Overview at 900×640 pairs the sidebar with the protection hero: the **Chat usage** ring, **Credits used** and **Time running** cards, four live status facts, the three primary actions, and **Recent activity**. The view switch and Settings sit in the hero dock.
 
-![CouchHop compact Overview with sidebar Chat usage ring, Credits used and Time in play cards, status facts, primary actions, and recent activity](assets/screenshot.png)
+![CouchHop compact Overview with sidebar Chat usage ring, Credits used and Time running cards, status facts, primary actions, and recent activity](assets/screenshot.png)
 
-**Chat usage at a glance.** The **Chat usage** card shows the active chat's real OpenCode context usage in a single circular gauge — percentage in the center, `tokens / limit` underneath, and recent chats with their own percentage bars. **Credits used** totals all-time OpenCode usage across chats (tokens and cost), and **Time in play** tracks uptime, last hop, last probe, and the next scheduled try.
+**Chat usage at a glance.** The **Chat usage** card shows the active chat's real OpenCode context usage in a single circular gauge — percentage in the center, `tokens / limit` underneath, and recent chats with their own percentage bars. **Credits used** totals all-time OpenCode usage across chats (tokens and cost), and **Time running** tracks uptime, last hop, last probe, and the next scheduled try.
 
 **Advanced when you need it.** Switching to Advanced expands the window to 1220×840 for **Routing** telemetry, **Auto recovery**, live stats, the recovery queue, the activity log, egress routes with recent hops, and diagnostics — restyled in the same charcoal palette.
 
@@ -208,7 +208,7 @@ The app has two views, switched with the **Overview / Advanced** control (hero d
 | **Overview dock (desktop, Overview)** | **Overview / Advanced** switch and **Settings** sit in the top-right of the Overview hero |
 | **Sidebar (Overview)** | Just the **Chat usage** card (the top bar carries the brand, view switch, and Settings) |
 | **Chat usage card** | Circular gauge of the active OpenCode chat's context usage (latest assistant message tokens over the model's context limit), token/limit caption, a recent-chat percentage list, and **Check quota** for a fresh probe |
-| **Overview (default)** | Plain-language protection hero with current route and wiring, **Credits used** card (all-time OpenCode tokens and cost across chats), **Time in play** card (uptime, last hop, last probe, next try), four status facts (Route, Egress IP, Auto recovery, Sessions), **Launch OpenCode** / **Hop now** / **Fix everything** actions, and **Recent activity**. Switches live in Advanced and Settings |
+| **Overview (default)** | Plain-language protection hero with current route and wiring, **Credits used** card (all-time OpenCode tokens and cost across chats), **Time running** card (uptime, last hop, last probe, next try), four status facts (Route, Egress IP, Auto recovery, Sessions), **Launch OpenCode** / **Hop now** / **Fix everything** actions, and **Recent activity**. Switches live in Advanced and Settings |
 | **Routing (Advanced)** | Master switch, four-lane selector, egress IP and WARP metadata, Hop now / Test quota / Check IP, live proxy telemetry |
 | **Auto recovery (Advanced)** | Queue count, Recover blocked chats / Probe first / Auto-hop switches, current state, next action, spent-IP streak, last probe, **Check now** |
 | **Stats (Advanced)** | Blocked, resolved, continued fresh, egress hops, and probe counts |

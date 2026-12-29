@@ -349,7 +349,7 @@ class DesktopTests(unittest.TestCase):
             "function usageModel(",
             "function renderUsageSide(",
             "Credits used",
-            "Time in play",
+            "Time running",
             "go-sessions",
         ):
             self.assertIn(marker, js)

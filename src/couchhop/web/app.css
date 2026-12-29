@@ -1733,9 +1733,26 @@ body[data-view="simple"] .overview-panel {
   padding: 2px 4px;
   border-radius: 7px;
 }
-.usage-row.active { background: rgba(255, 255, 255, 0.04); }
+.usage-row.active { background: rgba(255, 255, 255, 0.04); box-shadow: inset 0 0 0 1px var(--line); }
+.usage-row.has-open { grid-template-columns: minmax(0, 1fr) auto auto; }
 .usage-row.active .usage-label { color: var(--text); font-weight: 600; }
 .usage-row .usage-bar { grid-column: 1 / -1; }
+.usage-open {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.usage-open:hover { background: var(--surface-3); border-color: var(--line-hard); color: var(--accent-hi); }
+.usage-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.usage-open svg { display: block; width: 11px; height: 11px; }
 .usage-dot { display: block; width: 6px; height: 6px; border-radius: 50%; }
 .usage-dot.c-violet, .usage-bar i.c-violet { background: var(--accent); }
 .usage-dot.c-blue, .usage-bar i.c-blue { background: var(--info); }
@@ -1796,12 +1813,13 @@ body[data-view="simple"] .overview-panel {
   box-shadow: var(--shadow-out);
 }
 .ov-hero-body { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
-.ov-hero-kicker { display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; font-weight: 600; line-height: 1.2; color: var(--muted); }
 .hero-beacon { display: inline-block; width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: var(--dim); }
 .hero-beacon.ok { background: var(--ok); }
 .hero-beacon.warn { background: var(--warn); }
 .hero-beacon.idle { background: var(--dim); }
-.ov-hero-title { font-family: var(--font-display); font-size: 18px; font-weight: 650; line-height: 1.2; letter-spacing: -0.01em; color: var(--text); overflow-wrap: anywhere; }
+.ov-hero-title { display: flex; align-items: center; gap: 8px; font-family: var(--font-display); font-size: 18px; font-weight: 650; line-height: 1.2; letter-spacing: -0.01em; color: var(--text); overflow-wrap: anywhere; }
+.ov-hero-title .hero-beacon { width: 8px; height: 8px; flex: 0 0 8px; }
+.ov-hero-title-text { min-width: 0; }
 .ov-hero-sub { margin-top: 2px; max-width: 62ch; font-size: 11.5px; line-height: 1.4; color: var(--muted); }
 .ov-hero-dock { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex: 0 0 auto; max-width: 100%; padding-top: 0; }
 .ov-hero-dock:empty { display: none; }

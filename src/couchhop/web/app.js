@@ -498,9 +498,10 @@
         const rawPct = Math.max(0, num(chat.percent));
         const width = Math.min(100, rawPct).toFixed(1);
         const isActive = usage.active && chat.id === usage.active.id;
-        return `<div class="usage-row${isActive ? " active" : ""}" title="${esc(chat.title || "Untitled chat")} · ${Math.round(rawPct)}% · ${esc(fmtTokens(chat.tokens))} / ${esc(fmtTokens(chat.limit))} tokens">
+        return `<div class="usage-row${isActive ? " active has-open" : ""}" title="${esc(chat.title || "Untitled chat")} · ${Math.round(rawPct)}% · ${esc(fmtTokens(chat.tokens))} / ${esc(fmtTokens(chat.limit))} tokens">
           <span class="usage-label">${esc(chat.title || "Untitled chat")}</span>
           <span class="usage-val">${Math.round(rawPct)}%</span>
+          ${isActive ? `<button class="usage-open" type="button" data-action="open-chat" data-sid="${esc(chat.id)}" aria-label="Open active chat in OpenCode" title="Active chat — open in OpenCode"><svg viewBox="0 0 24 24" aria-hidden="true"><g fill="currentColor"><rect x="4" y="4" width="3.4" height="3.4" rx="0.8"/><rect x="10.3" y="4" width="3.4" height="3.4" rx="0.8"/><rect x="16.6" y="4" width="3.4" height="3.4" rx="0.8"/><rect x="4" y="10.3" width="3.4" height="3.4" rx="0.8"/><rect x="10.3" y="10.3" width="3.4" height="3.4" rx="0.8"/><rect x="16.6" y="10.3" width="3.4" height="3.4" rx="0.8"/><rect x="4" y="16.6" width="3.4" height="3.4" rx="0.8"/><rect x="10.3" y="16.6" width="3.4" height="3.4" rx="0.8"/><rect x="16.6" y="16.6" width="3.4" height="3.4" rx="0.8"/></g></svg></button>` : ""}
           <span class="usage-bar"><svg viewBox="0 0 100 3" preserveAspectRatio="none" aria-hidden="true"><rect class="usage-track" x="0" y="0" width="100" height="3"/><rect class="usage-fill" x="0" y="0" width="${width}" height="3"/></svg></span>
         </div>`;
       }).join("");
@@ -610,8 +611,7 @@
     hero.className = `overview-hero ov-hero-${tone}`;
     heroBody.innerHTML = `
       <div class="ov-hero-copy">
-        <div class="ov-hero-kicker"><span class="hero-beacon ${tone === "ok" ? "ok" : tone === "warn" ? "warn" : "idle"}"></span>${on ? (tone === "ok" ? "Protected" : "Attention") : "Paused"}</div>
-        <h1 class="ov-hero-title">${esc(title)}</h1>
+        <h1 class="ov-hero-title"><span class="hero-beacon ${tone === "ok" ? "ok" : tone === "warn" ? "warn" : "idle"}"></span><span class="ov-hero-title-text">${esc(title)}</span></h1>
         ${alerts.length ? "" : `<p class="ov-hero-sub">${esc(sub)}</p>`}
       </div>
       ${alerts.length ? `<div class="ov-alerts">${alerts.join("")}</div>` : ""}`;
@@ -649,7 +649,7 @@
       else if (blocked > 0) nextTry = "due now";
       timeCard.innerHTML = `
         <div class="metric-card-head">
-          <div class="metric-card-label">Time in play</div>
+          <div class="metric-card-label">Time running</div>
           <span class="metric-chip tone-active">Uptime</span>
         </div>
         <div class="metric-card-value">${esc(fmtDuration(uptime))}</div>
@@ -1945,6 +1945,11 @@
     return { message: res.message || (res.ok ? "Link opened." : "Could not open link."), tone: res.ok ? "ok" : "warn" };
   }
 
+  async function doOpenChat(sid) {
+    const res = await api("/api/open-chat", { session_id: sid });
+    return { message: res.message || (res.ok ? "Opened chat in OpenCode." : "Could not open chat."), tone: res.ok ? "ok" : "warn" };
+  }
+
   async function doSetLane(lane) {
     const res = await api("/api/lane", { lane });
     let tone = res.ok ? (res.ip_ok === false ? "warn" : "ok") : "warn";
@@ -2082,6 +2087,9 @@
         return;
       case "open-link":
         runTask(() => doOpenLink(el.dataset.target || "github"));
+        return;
+      case "open-chat":
+        runTask(() => doOpenChat(el.dataset.sid || ""));
         return;
       case "wire-couchhop": confirmWireCouchhop(); return;
       case "wire-direct": confirmWireDirect(); return;

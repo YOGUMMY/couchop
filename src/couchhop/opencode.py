@@ -1583,6 +1583,33 @@ class OpenCodeClient:
                     pass
             return {"ok": False, "message": f"Could not launch OpenCode Desktop: {exc}"}
 
+    def open_chat(self, session_id: str) -> dict[str, Any]:
+        sid = str(session_id or "").strip()
+        if not sid:
+            return {"ok": False, "message": "A chat id is required."}
+        url = "opencode://session?id=" + urllib.parse.quote(sid, safe="")
+        desktop = self.desktop_path()
+        if desktop:
+            env = self.proxy_env(self.app.proxy.port)
+            try:
+                kwargs: dict[str, Any] = {"env": env, "close_fds": True}
+                if sys.platform == "win32":
+                    kwargs["creationflags"] = DETACHED_PROCESS
+                subprocess.Popen([str(desktop), url], **kwargs)
+                return {"ok": True, "message": "Opened the active chat in OpenCode."}
+            except Exception:
+                pass
+        try:
+            if sys.platform == "win32" and hasattr(os, "startfile"):
+                os.startfile(url)  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", url], close_fds=True)
+            else:
+                subprocess.Popen(["xdg-open", url], close_fds=True)
+            return {"ok": True, "message": "Opened the active chat in OpenCode."}
+        except Exception as exc:
+            return {"ok": False, "message": f"Could not open the chat in OpenCode: {exc}"}
+
     def launch_cli(self, proxy_port: int) -> dict[str, Any]:
         cli = self.cli_path()
         if not cli:

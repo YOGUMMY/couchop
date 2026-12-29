@@ -1619,6 +1619,14 @@ class CouchHopApp:
                 self.events.emit("warn", "launch", str(res.get("message") or "Could not launch OpenCode."))
             return res
 
+    def open_chat(self, session_id: str) -> dict[str, Any]:
+        res = self.opencode.open_chat(session_id)
+        if res.get("ok"):
+            self.events.emit("ok", "opencode", str(res.get("message") or "Opened chat in OpenCode."))
+        else:
+            self.events.emit("warn", "opencode", str(res.get("message") or "Could not open chat in OpenCode."))
+        return res
+
     def open_folder(self, which: str = "data") -> dict[str, Any]:
         mapping = {
             "data": self.paths.data_dir(),
